@@ -1282,6 +1282,20 @@ export function OpenWorkflowStudio({
               </button>
             );
           })}
+          {activeDoc ? (
+            <PluginWidgetSlot
+              slot="document_sidebar"
+              installedPlugins={installedPlugins}
+              codePlugins={codePlugins}
+              uiProfile={activeRole?.uiProfile ?? "basic"}
+              member={activeMember}
+              role={activeRole}
+              document={activeDoc}
+              workflow={activeWorkflow}
+              revisions={activeRevisions}
+              onA2uiAction={handleA2uiAction}
+            />
+          ) : null}
         </aside>
 
         <main style={{ display: "flex", flexDirection: "column", gap: 14 }}>
