@@ -120,6 +120,54 @@ export interface IdentityGroupMapping {
   priority: number;
 }
 
+export type WebhookEventType =
+  | "stage.entered"
+  | "decision.recorded"
+  | "sla.escalated"
+  | "artifact.uploaded"
+  | "release.published"
+  | "release.unpublished"
+  | "retention.archived"
+  | "*";
+
+export interface WebhookSubscription {
+  id: string;
+  url: string;
+  secret: string;
+  events: WebhookEventType[];
+  enabled: boolean;
+  format?: "json" | "slack" | "teams" | "discord";
+  description?: string;
+  createdAt: string;
+}
+
+export interface WebhookDeliveryRecord {
+  id: string;
+  subscriptionId: string;
+  eventType: WebhookEventType;
+  status: "delivered" | "failed";
+  attempts: number;
+  httpStatus?: number;
+  error?: string;
+  deliveredAt: string;
+}
+
+export interface SubmissionLink {
+  id: string;
+  targetDocumentId: string;
+  relation: "amends" | "depends_on" | "supersedes" | "bundled_with" | "related";
+  label?: string;
+  createdByUid: string;
+  createdAt: string;
+}
+
+export interface RetentionPolicy {
+  enabled: boolean;
+  archiveAfterDays: number;
+  purgeAfterDays?: number;
+  respectLegalHold: boolean;
+}
+
 export interface Tenant {
   id: string;
   name: string;
@@ -132,6 +180,8 @@ export interface Tenant {
   updatedAt: string;
   ownerUid: string;
   identityGroupMappings?: IdentityGroupMapping[];
+  webhooks?: WebhookSubscription[];
+  retentionPolicy?: RetentionPolicy;
   githubMirror?: {
     enabled: boolean;
     owner: string;
@@ -431,6 +481,8 @@ export interface WorkflowDocument {
   artifacts?: WorkflowArtifact[];
   commerce?: SubmissionCommerceConfig;
   fulfillment?: SubmissionFulfillmentRecord;
+  links?: SubmissionLink[];
+  archivedAt?: string;
   amendments: ProposedAmendment[];
   comments: DocumentComment[];
   approvals: ApprovalRecord[];
@@ -563,6 +615,7 @@ export interface ExportOptions {
   includeHistory: boolean;
   includeVotes: boolean;
   includeMetadata: boolean;
+  watermarkText?: string;
 }
 
 export interface ExportResult {

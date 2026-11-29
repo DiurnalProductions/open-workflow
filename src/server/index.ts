@@ -11,6 +11,11 @@ import {
   createSignedActionToken,
   type ActionDecisionType,
 } from "../core/action-tokens";
+import {
+  parseSlackInteractionCallback,
+  parseTeamsCardCallback,
+  WebhookDispatcher,
+} from "../core/webhooks";
 import type { ExternalIdentityClaims } from "../core/identity-sync";
 import { PermissionDeniedError } from "../core/permissions";
 import type {
@@ -76,12 +81,16 @@ function sendHtml(res: ServerResponse, title: string) {
   res.end(html);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readTextBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
-  const text = Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const text = await readTextBody(req);
   if (!text.trim()) return {};
   return JSON.parse(text) as Record<string, unknown>;
 }
@@ -550,6 +559,44 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
               commerce: (payload.commerce ?? {}) as Record<string, unknown>,
             });
             break;
+          case "add_document_link":
+            await engine.addDocumentLink({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              targetDocumentId: String(payload.targetDocumentId),
+              relation: (payload.relation as "amends" | "depends_on" | "supersedes" | "bundled_with" | "related") || "related",
+              label: payload.label ? String(payload.label) : undefined,
+            });
+            break;
+          case "remove_document_link":
+            await engine.removeDocumentLink({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              linkId: String(payload.linkId),
+            });
+            break;
+          case "bulk_action":
+            await engine.bulkAdvanceOrAssign({
+              tenantId,
+              actorUid,
+              documentIds: Array.isArray(payload.documentIds)
+                ? payload.documentIds.map(String)
+                : [],
+              action: payload.action === "archive" ? "archive" : "assign_workflow",
+              workflowId: payload.workflowId ? String(payload.workflowId) : undefined,
+              reason: payload.reason ? String(payload.reason) : undefined,
+            });
+            break;
+          case "run_scheduled_maintenance":
+            await engine.runScheduledMaintenance({
+              tenantId,
+              actorUid,
+              nowIso: payload.nowIso ? String(payload.nowIso) : undefined,
+              webhookDispatcher: new WebhookDispatcher(),
+            });
+            break;
           case "save_template":
             await engine.saveDocumentTemplate({
               tenantId,
@@ -730,6 +777,78 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
             : undefined,
         });
         sendJson(res, 200, { document: updatedDoc });
+        return;
+      }
+
+      if (pathname === "/api/cron/tick" && method === "POST") {
+        if (!checkApiAuth(req)) {
+          sendJson(res, 401, { error: "Unauthorized" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const tenantId = String(body.tenantId || defaultTenantId);
+        const ws = await engine.getTenantWorkspace(tenantId);
+        const actorUid = String(body.actorUid || resolveUserUid(ws, req));
+        const report = await engine.runScheduledMaintenance({
+          tenantId,
+          actorUid,
+          nowIso: body.nowIso ? String(body.nowIso) : undefined,
+          webhookDispatcher: new WebhookDispatcher(),
+        });
+        sendJson(res, 200, report);
+        return;
+      }
+
+      if (pathname === "/api/callbacks/slack" && method === "POST") {
+        const raw = await readTextBody(req);
+        const parsed = parseSlackInteractionCallback(raw);
+        const updatedDoc = await engine.executeSignedDecisionToken({
+          token: parsed.token,
+          secret: actionSecret,
+          decision: parsed.decision,
+          note: parsed.note,
+        });
+        sendJson(res, 200, {
+          text: `Recorded ${parsed.decision} for ${updatedDoc.identifier} (${updatedDoc.currentStageId})`,
+        });
+        return;
+      }
+
+      if (pathname === "/api/callbacks/teams" && method === "POST") {
+        const body = await readJsonBody(req);
+        const parsed = parseTeamsCardCallback(body);
+        const updatedDoc = await engine.executeSignedDecisionToken({
+          token: parsed.token,
+          secret: actionSecret,
+          decision: parsed.decision,
+          note: parsed.note,
+        });
+        sendJson(res, 200, {
+          type: "message",
+          text: `Recorded ${parsed.decision} for ${updatedDoc.identifier} (${updatedDoc.currentStageId})`,
+        });
+        return;
+      }
+
+      if (pathname === "/api/audit/siem" && method === "GET") {
+        if (!checkApiAuth(req)) {
+          sendJson(res, 401, { error: "Unauthorized" });
+          return;
+        }
+        const tenantId = url.searchParams.get("tenantId") || defaultTenantId;
+        const format = url.searchParams.get("format") === "csv" ? "csv" : "jsonl";
+        const ws = await engine.getTenantWorkspace(tenantId);
+        const actorUid = url.searchParams.get("actorUid") || resolveUserUid(ws, req);
+        const exportRes = await engine.exportSiemAuditLog({
+          tenantId,
+          actorUid,
+          format,
+        });
+        res.writeHead(200, {
+          "Content-Type": exportRes.mimeType,
+          "Content-Disposition": `attachment; filename="${exportRes.filename}"`,
+        });
+        res.end(exportRes.content);
         return;
       }
 

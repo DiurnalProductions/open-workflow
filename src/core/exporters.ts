@@ -9,7 +9,7 @@ import {
   TextRun,
   type ParagraphChild,
 } from "docx";
-import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import { PDFDocument, StandardFonts, degrees, rgb } from "pdf-lib";
 import { verifyRevisionChain } from "./audit-ledger";
 import { computeWordDiff } from "./diff";
 import type {
@@ -196,6 +196,22 @@ export async function exportToPdf(
         `v${rev.versionNumber} | ${rev.timestamp.slice(0, 10)} | ${rev.stageName} | ${rev.actorName} (${rev.actorRole}): ${rev.summary}`,
         9.5
       );
+    }
+  }
+
+  if (options.watermarkText && options.watermarkText.trim()) {
+    const wmText = sanitizePdfText(options.watermarkText.trim()).slice(0, 72);
+    for (const p of pdf.getPages()) {
+      const dims = p.getSize();
+      p.drawText(wmText, {
+        x: Math.max(40, dims.width * 0.14),
+        y: dims.height * 0.42,
+        size: 28,
+        font: fontBold,
+        color: rgb(0.55, 0.58, 0.65),
+        opacity: 0.14,
+        rotate: degrees(35),
+      });
     }
   }
 

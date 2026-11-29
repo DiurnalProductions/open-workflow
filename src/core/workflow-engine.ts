@@ -4,6 +4,10 @@ import type {
   PublicMirrorAdapter,
   WorkflowBackendAdapter,
 } from "../adapters/types";
+import {
+  WebhookDispatcher,
+  type OutboundWebhookEvent,
+} from "./webhooks";
 import { verifySignedActionToken, type ActionDecisionType } from "./action-tokens";
 import {
   DEFAULT_SAFE_BUNDLE_VALIDATOR,
@@ -81,6 +85,7 @@ import {
   type SubmissionCommerceConfig,
   type SubmissionFulfillmentRecord,
   type SubmissionKind,
+  type SubmissionLink,
   type Tenant,
   type TenantMember,
   type TenantWorkspaceState,
@@ -88,6 +93,7 @@ import {
   type UiProfile,
   type VoteBallot,
   type VoteSession,
+  type WebhookDeliveryRecord,
   type WorkflowArtifact,
   type WorkflowDefinition,
   type WorkflowDocument,
@@ -2919,6 +2925,8 @@ export class WorkflowEngine {
         | "publicPortalDescription"
         | "githubMirror"
         | "identityGroupMappings"
+        | "webhooks"
+        | "retentionPolicy"
       >
     >;
   }): Promise<Tenant> {
@@ -3041,5 +3049,390 @@ export class WorkflowEngine {
 
   getRecommendedUiProfile(actor: ActorResolution): UiProfile {
     return actor.role.uiProfile;
+  }
+
+  async addDocumentLink(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    targetDocumentId: string;
+    relation: SubmissionLink["relation"];
+    label?: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "document:edit");
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
+
+    if (input.targetDocumentId === doc.id) {
+      throw new Error("A submission cannot link to itself");
+    }
+    const targetDoc = await this.backend.getDocument(input.tenantId, input.targetDocumentId);
+    if (!targetDoc) {
+      throw new Error(`Target document "${input.targetDocumentId}" not found`);
+    }
+
+    const link: SubmissionLink = {
+      id: makeId("lnk"),
+      targetDocumentId: targetDoc.id,
+      relation: input.relation,
+      label: input.label?.trim() || `${targetDoc.identifier}: ${targetDoc.title}`,
+      createdByUid: actor.member.uid,
+      createdAt: nowIso(),
+    };
+
+    const existingLinks = doc.links ?? [];
+    const filtered = existingLinks.filter(
+      (l) => !(l.targetDocumentId === targetDoc.id && l.relation === input.relation)
+    );
+    const updated: WorkflowDocument = {
+      ...doc,
+      versionNumber: doc.versionNumber + 1,
+      links: [...filtered, link],
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      "edit",
+      `Linked (${input.relation}) -> ${targetDoc.identifier}`,
+      doc.sections,
+      false
+    );
+    return updated;
+  }
+
+  async removeDocumentLink(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    linkId: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "document:edit");
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
+
+    const nextLinks = (doc.links ?? []).filter((l) => l.id !== input.linkId);
+    const updated: WorkflowDocument = {
+      ...doc,
+      versionNumber: doc.versionNumber + 1,
+      links: nextLinks,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      "edit",
+      `Removed linked item ${input.linkId}`,
+      doc.sections,
+      false
+    );
+    return updated;
+  }
+
+  async bulkAdvanceOrAssign(input: {
+    tenantId: string;
+    actorUid: string;
+    documentIds: string[];
+    action: "assign_workflow" | "archive";
+    workflowId?: string;
+    reason?: string;
+  }): Promise<{
+    updatedIds: string[];
+    skipped: Array<{ documentId: string; reason: string }>;
+  }> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    const updatedIds: string[] = [];
+    const skipped: Array<{ documentId: string; reason: string }> = [];
+
+    for (const documentId of input.documentIds) {
+      try {
+        if (input.action === "assign_workflow") {
+          if (!input.workflowId) {
+            throw new Error("workflowId is required for bulk assign_workflow");
+          }
+          await this.assignDocumentWorkflow({
+            tenantId: input.tenantId,
+            documentId,
+            actorUid: input.actorUid,
+            workflowId: input.workflowId,
+            reason: input.reason || "Bulk workflow assignment",
+          });
+          updatedIds.push(documentId);
+        } else {
+          if (
+            !hasPermission(actor.member, actor.role, "workflow:override") &&
+            !hasPermission(actor.member, actor.role, "document:edit")
+          ) {
+            assertPermission(actor.member, actor.role, "document:edit");
+          }
+          const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, documentId);
+          this.assertNotUnderLegalHold(doc);
+          const timestamp = nowIso();
+          const archived: WorkflowDocument = {
+            ...doc,
+            status: "archived",
+            archivedAt: timestamp,
+            versionNumber: doc.versionNumber + 1,
+            updatedAt: timestamp,
+          };
+          await this.backend.saveDocument(input.tenantId, archived);
+          await this.recordRevision(
+            input.tenantId,
+            archived,
+            stage,
+            actor,
+            "transition",
+            input.reason || "Bulk archived",
+            doc.sections,
+            false
+          );
+          updatedIds.push(documentId);
+        }
+      } catch (err) {
+        skipped.push({
+          documentId,
+          reason: err instanceof Error ? err.message : "Failed",
+        });
+      }
+    }
+
+    return { updatedIds, skipped };
+  }
+
+  async runScheduledMaintenance(input: {
+    tenantId: string;
+    actorUid: string;
+    nowIso?: string;
+    webhookDispatcher?: WebhookDispatcher;
+    fetchImpl?: typeof fetch;
+  }): Promise<{
+    evaluatedCount: number;
+    escalatedDocumentIds: string[];
+    archivedDocumentIds: string[];
+    skippedLegalHoldIds: string[];
+    webhookDeliveries: WebhookDeliveryRecord[];
+  }> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    const tenant = await this.backend.getTenant(input.tenantId);
+    if (!tenant) {
+      throw new Error(`Tenant "${input.tenantId}" not found`);
+    }
+
+    const nowStr = input.nowIso ?? nowIso();
+    const nowMs = Date.parse(nowStr);
+    const docs = await this.backend.listDocuments(input.tenantId);
+    const escalatedDocumentIds: string[] = [];
+    const archivedDocumentIds: string[] = [];
+    const skippedLegalHoldIds: string[] = [];
+    const webhookDeliveries: WebhookDeliveryRecord[] = [];
+    const dispatcher = input.webhookDispatcher ?? new WebhookDispatcher();
+    const subscriptions = tenant.webhooks ?? [];
+
+    for (const doc of docs) {
+      if (doc.status === "active") {
+        const { document: nextDoc, escalated } = await this.evaluateSlaEscalations({
+          tenantId: input.tenantId,
+          documentId: doc.id,
+          actorUid: input.actorUid,
+          nowIso: nowStr,
+        });
+        if (escalated) {
+          escalatedDocumentIds.push(doc.id);
+          if (subscriptions.length > 0) {
+            const event: OutboundWebhookEvent = {
+              id: makeId("evt"),
+              tenantId: input.tenantId,
+              type: "sla.escalated",
+              occurredAt: nowStr,
+              documentId: nextDoc.id,
+              identifier: nextDoc.identifier,
+              title: nextDoc.title,
+              summary: `SLA escalation triggered; moved to stage "${nextDoc.currentStageId}"`,
+              actorUid: input.actorUid,
+            };
+            const deliveries = await dispatcher.dispatch(subscriptions, event, {
+              fetchImpl: input.fetchImpl,
+            });
+            webhookDeliveries.push(...deliveries);
+          }
+        }
+      }
+
+      if (
+        tenant.retentionPolicy?.enabled &&
+        (doc.status === "completed" || doc.status === "rejected")
+      ) {
+        const updatedMs = Date.parse(doc.updatedAt);
+        const ageDays = (nowMs - updatedMs) / 86_400_000;
+        if (ageDays >= tenant.retentionPolicy.archiveAfterDays) {
+          if (tenant.retentionPolicy.respectLegalHold && doc.legalHold?.active) {
+            skippedLegalHoldIds.push(doc.id);
+          } else {
+            const { stage } = await this.getDocAndWorkflow(input.tenantId, doc.id);
+            const archivedDoc: WorkflowDocument = {
+              ...doc,
+              status: "archived",
+              archivedAt: nowStr,
+              versionNumber: doc.versionNumber + 1,
+              updatedAt: nowStr,
+            };
+            await this.backend.saveDocument(input.tenantId, archivedDoc);
+            await this.recordRevision(
+              input.tenantId,
+              archivedDoc,
+              stage,
+              actor,
+              "transition",
+              `Auto-archived by ${tenant.retentionPolicy.archiveAfterDays}-day retention policy`,
+              doc.sections,
+              false
+            );
+            archivedDocumentIds.push(doc.id);
+            if (subscriptions.length > 0) {
+              const event: OutboundWebhookEvent = {
+                id: makeId("evt"),
+                tenantId: input.tenantId,
+                type: "retention.archived",
+                occurredAt: nowStr,
+                documentId: archivedDoc.id,
+                identifier: archivedDoc.identifier,
+                title: archivedDoc.title,
+                summary: `Auto-archived under ${tenant.retentionPolicy.archiveAfterDays}-day retention policy`,
+                actorUid: input.actorUid,
+              };
+              const deliveries = await dispatcher.dispatch(subscriptions, event, {
+                fetchImpl: input.fetchImpl,
+              });
+              webhookDeliveries.push(...deliveries);
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      evaluatedCount: docs.length,
+      escalatedDocumentIds,
+      archivedDocumentIds,
+      skippedLegalHoldIds,
+      webhookDeliveries,
+    };
+  }
+
+  async exportSiemAuditLog(input: {
+    tenantId: string;
+    actorUid: string;
+    format: "jsonl" | "csv";
+  }): Promise<{
+    filename: string;
+    mimeType: string;
+    content: string;
+    recordCount: number;
+  }> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "tenant:manage") &&
+      !hasPermission(actor.member, actor.role, "users:manage") &&
+      !hasPermission(actor.member, actor.role, "document:export")
+    ) {
+      assertPermission(actor.member, actor.role, "document:export");
+    }
+
+    const docs = await this.backend.listDocuments(input.tenantId);
+    const rows: Array<{
+      tenantId: string;
+      documentId: string;
+      identifier: string;
+      versionNumber: number;
+      actionType: string;
+      stageName: string;
+      actorUid: string;
+      actorName: string;
+      actorRole: string;
+      timestamp: string;
+      summary: string;
+      entryHash: string;
+    }> = [];
+
+    for (const doc of docs) {
+      const revs = await this.backend.listRevisions(input.tenantId, doc.id);
+      for (const r of revs) {
+        rows.push({
+          tenantId: input.tenantId,
+          documentId: doc.id,
+          identifier: doc.identifier,
+          versionNumber: r.versionNumber,
+          actionType: r.actionType,
+          stageName: r.stageName,
+          actorUid: r.actorUid,
+          actorName: r.actorName,
+          actorRole: r.actorRole,
+          timestamp: r.timestamp,
+          summary: r.summary,
+          entryHash: r.entryHash ?? "",
+        });
+      }
+    }
+
+    rows.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+
+    if (input.format === "csv") {
+      const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const header = [
+        "timestamp",
+        "tenantId",
+        "documentId",
+        "identifier",
+        "versionNumber",
+        "actionType",
+        "stageName",
+        "actorUid",
+        "actorName",
+        "actorRole",
+        "summary",
+        "entryHash",
+      ].join(",");
+      const body = rows.map((r) =>
+        [
+          r.timestamp,
+          r.tenantId,
+          r.documentId,
+          r.identifier,
+          r.versionNumber,
+          r.actionType,
+          r.stageName,
+          r.actorUid,
+          r.actorName,
+          r.actorRole,
+          r.summary,
+          r.entryHash,
+        ]
+          .map(esc)
+          .join(",")
+      );
+      return {
+        filename: `siem-audit-${input.tenantId}.csv`,
+        mimeType: "text/csv; charset=utf-8",
+        content: [header, ...body].join("\n"),
+        recordCount: rows.length,
+      };
+    }
+
+    return {
+      filename: `siem-audit-${input.tenantId}.jsonl`,
+      mimeType: "application/x-ndjson; charset=utf-8",
+      content: rows.map((r) => JSON.stringify(r)).join("\n"),
+      recordCount: rows.length,
+    };
   }
 }

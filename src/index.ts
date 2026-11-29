@@ -9,6 +9,7 @@ export * from "./core/exporters";
 export * from "./core/importers";
 export * from "./core/identity-sync";
 export * from "./core/action-tokens";
+export * from "./core/webhooks";
 export * from "./core/search";
 export {
   generateWorkflowFromNaturalLanguage,
