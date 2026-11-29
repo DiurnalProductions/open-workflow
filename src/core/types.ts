@@ -124,6 +124,8 @@ export interface DocumentSection {
   heading: string;
   body: string;
   order: number;
+  version?: number;
+  editableByRoles?: string[];
 }
 
 export interface ProposedAmendment {
@@ -140,6 +142,8 @@ export interface ProposedAmendment {
   resolvedByUid?: string;
   resolvedByName?: string;
   resolvedAt?: string;
+  parentAmendmentId?: string;
+  sourceAuthor?: string;
 }
 
 export interface DocumentComment {
@@ -211,6 +215,7 @@ export interface DocumentRevision {
   actorRole: string;
   actionType:
     | "create"
+    | "import"
     | "edit"
     | "redline_proposed"
     | "redline_accepted"
@@ -226,7 +231,9 @@ export interface DocumentRevision {
     | "clerk_override"
     | "restore"
     | "publish"
-    | "unpublish";
+    | "unpublish"
+    | "legal_hold_updated"
+    | "sla_escalated";
   summary: string;
   publicVisible: boolean;
   timestamp: string;
@@ -328,7 +335,10 @@ export type WidgetSlot =
   | "document_header"
   | "document_sidebar"
   | "document_footer"
-  | "public_banner";
+  | "public_banner"
+  | "document_editor_toolbar"
+  | "workflow_inspector"
+  | "compliance_panel";
 
 export interface DeclarativeWidgetDefinition {
   id: string;
@@ -435,7 +445,15 @@ export const DeclarativeWidgetSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   description: z.string().optional(),
-  slot: z.enum(["document_header", "document_sidebar", "document_footer", "public_banner"]),
+  slot: z.enum([
+    "document_header",
+    "document_sidebar",
+    "document_footer",
+    "public_banner",
+    "document_editor_toolbar",
+    "workflow_inspector",
+    "compliance_panel",
+  ]),
   kind: z.enum(["metric_formula", "checklist", "callout", "a2ui_surface", "metadata_inspector"]),
   visibleToProfiles: z.array(z.enum(["admin", "counsel", "legislator", "basic", "public"])).optional(),
   requiredPermissions: z.array(PermissionSchema).optional(),

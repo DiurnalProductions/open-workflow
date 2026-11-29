@@ -85,6 +85,25 @@ function triggerDownload(filename: string, mimeType: string, bytes: Uint8Array) 
   URL.revokeObjectURL(url);
 }
 
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
 const cardStyle: React.CSSProperties = {
   border: "1px solid var(--ow-border, #cbd5e1)",
   borderRadius: 12,
@@ -358,8 +377,48 @@ export function OpenWorkflowStudio({
               sections: payload.sections as DocumentSection[] | undefined,
               metadata: payload.metadata as Record<string, unknown> | undefined,
               summary: payload.summary ? String(payload.summary) : undefined,
+              expectedVersion:
+                payload.expectedVersion !== undefined ? Number(payload.expectedVersion) : undefined,
+              expectedSectionVersions: payload.expectedSectionVersions as
+                | Record<string, number>
+                | undefined,
             });
             break;
+          case "update_section":
+            await engine.updateSection({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              sectionId: String(payload.sectionId),
+              heading: payload.heading ? String(payload.heading) : undefined,
+              body: String(payload.body ?? ""),
+              expectedSectionVersion:
+                payload.expectedSectionVersion !== undefined
+                  ? Number(payload.expectedSectionVersion)
+                  : undefined,
+              summary: payload.summary ? String(payload.summary) : undefined,
+            });
+            break;
+          case "import_document": {
+            const bytes = base64ToUint8(String(payload.fileBase64 || ""));
+            const customImporters = codePlugins
+              .filter((p) => p.enabled)
+              .flatMap((p) => p.importers ?? []);
+            const imported = await engine.importDocument({
+              tenantId,
+              actorUid,
+              bytes,
+              filename: String(payload.filename || "imported.docx"),
+              workflowId: payload.workflowId ? String(payload.workflowId) : undefined,
+              templateId: payload.templateId ? String(payload.templateId) : undefined,
+              identifier: payload.identifier ? String(payload.identifier) : undefined,
+              documentType: payload.documentType ? String(payload.documentType) : undefined,
+              importTrackedChangesAsRedlines: payload.importTrackedChangesAsRedlines !== false,
+              customImporters,
+            });
+            setSelectedDocId(imported.id);
+            break;
+          }
           case "propose_amendment":
             await engine.proposeAmendment({
               tenantId,
@@ -795,16 +854,51 @@ export function OpenWorkflowStudio({
 
       <div style={{ display: "grid", gridTemplateColumns: "minmax(240px, 290px) 1fr", gap: 16, alignItems: "start" }}>
         <aside style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <strong style={{ fontSize: 14 }}>Documents ({workspace.documents.length})</strong>
             {canCreateDoc ? (
-              <button
-                type="button"
-                style={{ ...primaryBtnStyle, padding: "5px 10px", fontSize: 12 }}
-                onClick={() => setShowNewDocModal((v) => !v)}
-              >
-                + New
-              </button>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <label
+                  style={{
+                    ...btnStyle,
+                    padding: "5px 8px",
+                    fontSize: 11,
+                    display: "inline-block",
+                    cursor: "pointer",
+                  }}
+                  title="Import .docx (including Track Changes), .md, or .txt"
+                >
+                  Import .docx
+                  <input
+                    type="file"
+                    accept=".docx,.md,.markdown,.txt"
+                    style={{ display: "none" }}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const buf = await file.arrayBuffer();
+                      const fileBase64 = uint8ToBase64(new Uint8Array(buf));
+                      await runMutation(
+                        "import_document",
+                        {
+                          filename: file.name,
+                          fileBase64,
+                          workflowId: activeWorkflow?.id,
+                        },
+                        `Importing ${file.name}...`
+                      );
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  style={{ ...primaryBtnStyle, padding: "5px 10px", fontSize: 12 }}
+                  onClick={() => setShowNewDocModal((v) => !v)}
+                >
+                  + New
+                </button>
+              </div>
             ) : null}
           </div>
 
@@ -1081,6 +1175,7 @@ export function OpenWorkflowStudio({
                               title: draftTitle,
                               sections: draftSections,
                               metadata: parsedMeta,
+                              expectedVersion: activeDoc.versionNumber,
                             },
                             "Saving document revision..."
                           );

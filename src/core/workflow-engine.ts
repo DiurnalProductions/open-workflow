@@ -1,5 +1,6 @@
 import type { PublicMirrorAdapter, WorkflowBackendAdapter } from "../adapters/types";
 import { computeDocumentDiff } from "./diff";
+import { DocumentImporterRegistry, type DocumentImporter } from "./importers";
 import {
   assertPermission,
   canApproveAtStage,
@@ -8,6 +9,25 @@ import {
   canVoteAtStage,
   hasPermission,
 } from "./permissions";
+
+export class ConcurrencyConflictError extends Error {
+  readonly expectedVersion?: number;
+  readonly actualVersion: number;
+  readonly conflictingSectionIds: string[];
+
+  constructor(
+    message: string,
+    actualVersion: number,
+    expectedVersion?: number,
+    conflictingSectionIds: string[] = []
+  ) {
+    super(message);
+    this.name = "ConcurrencyConflictError";
+    this.actualVersion = actualVersion;
+    this.expectedVersion = expectedVersion;
+    this.conflictingSectionIds = conflictingSectionIds;
+  }
+}
 import {
   PluginManifestSchema,
   type ApprovalRecord,
@@ -344,10 +364,10 @@ export class WorkflowEngine {
     const mergedMetadata = { ...baseMetadata, ...(input.metadata ?? {}) };
     const sections =
       input.sections && input.sections.length > 0
-        ? input.sections.map((s, idx) => ({ ...s, order: s.order ?? idx + 1 }))
+        ? input.sections.map((s, idx) => ({ ...s, order: s.order ?? idx + 1, version: s.version ?? 1 }))
         : template
-          ? template.defaultSections.map((s) => ({ ...s, id: makeId("sec") }))
-          : [{ id: makeId("sec"), heading: "Section 1. Purpose", body: "", order: 1 }];
+          ? template.defaultSections.map((s) => ({ ...s, id: makeId("sec"), version: 1 }))
+          : [{ id: makeId("sec"), heading: "Section 1. Purpose", body: "", order: 1, version: 1 }];
 
     const timestamp = nowIso();
     const docId = makeId("doc");
@@ -404,6 +424,8 @@ export class WorkflowEngine {
     sections?: DocumentSection[];
     metadata?: Record<string, unknown>;
     summary?: string;
+    expectedVersion?: number;
+    expectedSectionVersions?: Record<string, number>;
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
@@ -413,13 +435,53 @@ export class WorkflowEngine {
       throw new Error(`Role "${actor.role.name}" cannot directly edit in stage "${stage.name}"`);
     }
 
+    if (input.expectedVersion !== undefined && doc.versionNumber !== input.expectedVersion) {
+      throw new ConcurrencyConflictError(
+        `Version conflict on "${doc.identifier}": expected v${input.expectedVersion}, found v${doc.versionNumber}`,
+        doc.versionNumber,
+        input.expectedVersion
+      );
+    }
+
+    if (input.expectedSectionVersions) {
+      const conflicts: string[] = [];
+      for (const [secId, expectedVer] of Object.entries(input.expectedSectionVersions)) {
+        const existingSec = doc.sections.find((s) => s.id === secId);
+        const actualVer = existingSec?.version ?? 1;
+        if (actualVer !== expectedVer) {
+          conflicts.push(secId);
+        }
+      }
+      if (conflicts.length > 0) {
+        throw new ConcurrencyConflictError(
+          `Section version conflict on ${conflicts.join(", ")}`,
+          doc.versionNumber,
+          input.expectedVersion,
+          conflicts
+        );
+      }
+    }
+
     const previousSections = doc.sections.map((s) => ({ ...s }));
+    const nextSections = input.sections
+      ? input.sections.map((s, i) => {
+          const prev = doc.sections.find((p) => p.id === s.id);
+          const changed = !prev || prev.heading !== s.heading || prev.body !== s.body;
+          const prevVer = prev?.version ?? 1;
+          return {
+            ...s,
+            order: s.order ?? i + 1,
+            version: changed ? prevVer + 1 : prevVer,
+          };
+        })
+      : doc.sections;
+
     const updated: WorkflowDocument = {
       ...doc,
       title: input.title ?? doc.title,
       subtitle: input.subtitle !== undefined ? input.subtitle : doc.subtitle,
       identifier: input.identifier ?? doc.identifier,
-      sections: input.sections ? input.sections.map((s, i) => ({ ...s, order: s.order ?? i + 1 })) : doc.sections,
+      sections: nextSections,
       metadata: input.metadata ? { ...doc.metadata, ...input.metadata } : doc.metadata,
       versionNumber: doc.versionNumber + 1,
       updatedAt: nowIso(),
@@ -437,6 +499,173 @@ export class WorkflowEngine {
       true
     );
     return updated;
+  }
+
+  async updateSection(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    sectionId: string;
+    heading?: string;
+    body: string;
+    expectedSectionVersion?: number;
+    summary?: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    if (!canEditAtStage(actor.member, actor.role, stage)) {
+      assertPermission(actor.member, actor.role, "document:edit", `Cannot edit in stage "${stage.name}"`);
+      throw new Error(`Role "${actor.role.name}" cannot directly edit in stage "${stage.name}"`);
+    }
+
+    const target = doc.sections.find((s) => s.id === input.sectionId);
+    if (!target) {
+      throw new Error(`Section "${input.sectionId}" not found`);
+    }
+
+    const actualSecVersion = target.version ?? 1;
+    if (input.expectedSectionVersion !== undefined && actualSecVersion !== input.expectedSectionVersion) {
+      throw new ConcurrencyConflictError(
+        `Section "${target.heading}" changed remotely (expected section v${input.expectedSectionVersion}, actual v${actualSecVersion})`,
+        doc.versionNumber,
+        undefined,
+        [target.id]
+      );
+    }
+
+    const previousSections = doc.sections.map((s) => ({ ...s }));
+    const nextSections = doc.sections.map((s) =>
+      s.id === input.sectionId
+        ? {
+            ...s,
+            heading: input.heading ?? s.heading,
+            body: input.body,
+            version: actualSecVersion + 1,
+          }
+        : s
+    );
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      sections: nextSections,
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      "edit",
+      input.summary || `Updated section "${target.heading}" in ${stage.name}`,
+      previousSections,
+      true
+    );
+    return updated;
+  }
+
+  async importDocument(input: {
+    tenantId: string;
+    actorUid: string;
+    bytes: Uint8Array;
+    filename: string;
+    workflowId?: string;
+    templateId?: string;
+    identifier?: string;
+    documentType?: string;
+    importTrackedChangesAsRedlines?: boolean;
+    customImporters?: DocumentImporter[];
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "document:create");
+
+    const registry = new DocumentImporterRegistry(input.customImporters);
+    const parsed = await registry.importFile(input.bytes, input.filename);
+
+    const workflows = await this.backend.listWorkflows(input.tenantId);
+    const template = input.templateId
+      ? await this.backend.getTemplate(input.tenantId, input.templateId)
+      : null;
+    const workflowId = input.workflowId || template?.defaultWorkflowId || workflows[0]?.id;
+    if (!workflowId) {
+      throw new Error("A workflowId or existing tenant workflow is required to import a document");
+    }
+    const workflow = await this.backend.getWorkflow(input.tenantId, workflowId);
+    if (!workflow) {
+      throw new Error(`Workflow "${workflowId}" not found`);
+    }
+    const sortedStages = [...workflow.stages].sort((a, b) => a.order - b.order);
+    const initialStage = sortedStages[0];
+    if (!initialStage) {
+      throw new Error(`Workflow "${workflow.id}" has no stages`);
+    }
+
+    const timestamp = nowIso();
+    const docId = makeId("doc");
+    const identifier =
+      input.identifier ||
+      `${template?.identifierPrefix ?? "IMP"}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    const importedAmendments: ProposedAmendment[] =
+      input.importTrackedChangesAsRedlines === false
+        ? []
+        : parsed.trackedAmendments.map((ta) => ({
+            id: makeId("amd"),
+            sectionId: ta.sectionId,
+            authorUid: actor.member.uid,
+            authorName: ta.authorName,
+            authorRole: actor.role.name,
+            sourceAuthor: ta.authorName,
+            rationale: ta.rationale,
+            originalBody: ta.originalBody,
+            proposedBody: ta.proposedBody,
+            status: "pending",
+            createdAt: ta.createdAt || timestamp,
+          }));
+
+    const doc: WorkflowDocument = {
+      id: docId,
+      tenantId: input.tenantId,
+      identifier,
+      title: parsed.title,
+      subtitle: parsed.subtitle,
+      documentType: input.documentType || template?.documentType || "Imported Document",
+      templateId: template?.id,
+      workflowId: workflow.id,
+      currentStageId: initialStage.id,
+      status: this.deriveStatusFromStage(initialStage),
+      versionNumber: 1,
+      sections: parsed.sections,
+      metadata: {
+        importedFromFilename: input.filename,
+        importedTrackedChangesCount: importedAmendments.length,
+      },
+      amendments: importedAmendments,
+      comments: [],
+      approvals: [],
+      votes: [],
+      publicRelease: { published: false },
+      createdByUid: actor.member.uid,
+      createdByName: actor.member.displayName,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+
+    await this.backend.saveDocument(input.tenantId, doc);
+    await this.recordRevision(
+      input.tenantId,
+      doc,
+      initialStage,
+      actor,
+      "import",
+      `Imported "${doc.title}" from ${input.filename}${importedAmendments.length > 0 ? ` (${importedAmendments.length} Word Track Changes converted to redlines)` : ""}`,
+      [],
+      true
+    );
+    return doc;
   }
 
   async proposeAmendment(input: {

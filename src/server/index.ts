@@ -315,8 +315,44 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
               sections: payload.sections as DocumentSection[] | undefined,
               metadata: payload.metadata as Record<string, unknown> | undefined,
               summary: payload.summary ? String(payload.summary) : undefined,
+              expectedVersion:
+                payload.expectedVersion !== undefined ? Number(payload.expectedVersion) : undefined,
+              expectedSectionVersions: payload.expectedSectionVersions as
+                | Record<string, number>
+                | undefined,
             });
             break;
+          case "update_section":
+            await engine.updateSection({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              sectionId: String(payload.sectionId),
+              heading: payload.heading ? String(payload.heading) : undefined,
+              body: String(payload.body ?? ""),
+              expectedSectionVersion:
+                payload.expectedSectionVersion !== undefined
+                  ? Number(payload.expectedSectionVersion)
+                  : undefined,
+              summary: payload.summary ? String(payload.summary) : undefined,
+            });
+            break;
+          case "import_document": {
+            const b64 = String(payload.fileBase64 || "");
+            const bytes = new Uint8Array(Buffer.from(b64, "base64"));
+            await engine.importDocument({
+              tenantId,
+              actorUid,
+              bytes,
+              filename: String(payload.filename || "imported.docx"),
+              workflowId: payload.workflowId ? String(payload.workflowId) : undefined,
+              templateId: payload.templateId ? String(payload.templateId) : undefined,
+              identifier: payload.identifier ? String(payload.identifier) : undefined,
+              documentType: payload.documentType ? String(payload.documentType) : undefined,
+              importTrackedChangesAsRedlines: payload.importTrackedChangesAsRedlines !== false,
+            });
+            break;
+          }
           case "propose_amendment":
             await engine.proposeAmendment({
               tenantId,

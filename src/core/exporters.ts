@@ -1,4 +1,13 @@
-import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
+import {
+  DeletedTextRun,
+  Document,
+  HeadingLevel,
+  InsertedTextRun,
+  Packer,
+  Paragraph,
+  TextRun,
+  type ParagraphChild,
+} from "docx";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { computeWordDiff } from "./diff";
 import type {
@@ -242,6 +251,8 @@ export async function exportToDocx(
     }
   }
 
+  let nextRevisionId = 1;
+
   for (const section of [...doc.sections].sort((a, b) => a.order - b.order)) {
     children.push(new Paragraph({ text: section.heading, heading: HeadingLevel.HEADING_2 }));
     const pending = options.mode === "redlined" ? getPendingAmendmentsForSection(doc, section.id) : [];
@@ -249,12 +260,29 @@ export async function exportToDocx(
     if (pending.length > 0) {
       const latest = pending[pending.length - 1];
       const chunks = computeWordDiff(section.body, latest.proposedBody);
-      const runs = chunks.map((chunk) => {
+      const runs: ParagraphChild[] = chunks.map((chunk) => {
         if (chunk.op === "remove") {
-          return new TextRun({ text: chunk.text, strike: true, color: "B91C1C" });
+          const revId = nextRevisionId++;
+          return new DeletedTextRun({
+            id: revId,
+            author: latest.authorName,
+            date: latest.createdAt,
+            text: chunk.text,
+            strike: true,
+            color: "B91C1C",
+          });
         }
         if (chunk.op === "add") {
-          return new TextRun({ text: chunk.text, underline: {}, bold: true, color: "15803D" });
+          const revId = nextRevisionId++;
+          return new InsertedTextRun({
+            id: revId,
+            author: latest.authorName,
+            date: latest.createdAt,
+            text: chunk.text,
+            underline: {},
+            bold: true,
+            color: "15803D",
+          });
         }
         return new TextRun({ text: chunk.text });
       });

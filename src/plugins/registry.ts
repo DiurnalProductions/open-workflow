@@ -1,4 +1,5 @@
 import type { DocumentExporter } from "../core/exporters";
+import type { DocumentImporter } from "../core/importers";
 import { hasPermission } from "../core/permissions";
 import {
   PluginManifestSchema,
@@ -15,6 +16,7 @@ import type { WorkflowEngineHook } from "../core/workflow-engine";
 
 export interface OpenWorkflowCodePlugin extends OpenWorkflowPluginManifest {
   exporters?: DocumentExporter[];
+  importers?: DocumentImporter[];
   hooks?: WorkflowEngineHook[];
 }
 
@@ -80,6 +82,10 @@ export class PluginRegistry {
 
   getCodeExporters(): DocumentExporter[] {
     return this.getEnabled().flatMap((p) => p.exporters ?? []);
+  }
+
+  getImporters(): DocumentImporter[] {
+    return this.getEnabled().flatMap((p) => p.importers ?? []);
   }
 
   getGenUIIntents(): PluginGenUIIntent[] {
