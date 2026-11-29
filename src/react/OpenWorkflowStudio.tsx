@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import type { ActionPayload } from "@a2ui/web_core";
 import { LocalRuleGenUIProvider, type GenUIProvider } from "../a2ui/genui-provider";
 import { buildRoleAdaptiveSurfaceMessages } from "../a2ui/surface-composer";
+import { buildApprovalCardPayloads } from "../core/action-tokens";
 import { verifyRevisionChain, type ChainVerificationResult } from "../core/audit-ledger";
 import { computeDocumentDiff } from "../core/diff";
 import {
@@ -19,6 +20,8 @@ import type {
   DocumentSection,
   DocumentTemplate,
   ExportFormat,
+  IdentityGroupMapping,
+  IdentityProviderKind,
   OpenWorkflowPluginManifest,
   Permission,
   RoleDefinition,
@@ -217,6 +220,10 @@ export function OpenWorkflowStudio({
   const [pluginJsonInput, setPluginJsonInput] = useState("");
   const [legalHoldReason, setLegalHoldReason] = useState("Records preservation / litigation hold");
   const [chainVerification, setChainVerification] = useState<ChainVerificationResult | null>(null);
+  const [ssoProvider, setSsoProvider] = useState<IdentityProviderKind>("entra_id");
+  const [ssoGroupId, setSsoGroupId] = useState("");
+  const [ssoGroupName, setSsoGroupName] = useState("");
+  const [ssoTargetRoleId, setSsoTargetRoleId] = useState(workspace.roles[0]?.id ?? "");
 
   useEffect(() => {
     setActingUid(currentUserUid);
@@ -624,6 +631,15 @@ export function OpenWorkflowStudio({
               tenantId,
               actorUid,
               patch: payload.patch as Partial<Tenant>,
+            });
+            break;
+          case "sync_identity_groups":
+            await engine.updateTenantSettings({
+              tenantId,
+              actorUid,
+              patch: {
+                identityGroupMappings: payload.mappings as IdentityGroupMapping[],
+              },
             });
             break;
           case "install_plugin":
@@ -2193,6 +2209,134 @@ export function OpenWorkflowStudio({
                     + Add User
                   </button>
                 </div>
+              </div>
+
+              <div style={{ paddingTop: 14, borderTop: "1px solid var(--ow-border, #e2e8f0)", display: "flex", flexDirection: "column", gap: 10 }}>
+                <h3 style={{ margin: 0, fontSize: 15 }}>
+                  Enterprise OIDC / Entra ID / Okta Group-to-Role Sync ({workspace.tenant.identityGroupMappings?.length ?? 0})
+                </h3>
+                {(workspace.tenant.identityGroupMappings ?? []).map((map) => (
+                  <div key={map.id} style={{ padding: 8, borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)", display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, gap: 8, flexWrap: "wrap" }}>
+                    <span>
+                      <strong>{map.provider.toUpperCase()}</strong> · Group <code>{map.externalGroupName}</code> ({map.externalGroupId}) &rarr; <code>{map.targetRoleId}</code>
+                    </span>
+                    <button
+                      type="button"
+                      style={btnStyle}
+                      onClick={() =>
+                        runMutation(
+                          "sync_identity_groups",
+                          {
+                            mappings: (workspace.tenant.identityGroupMappings ?? []).filter(
+                              (m) => m.id !== map.id
+                            ),
+                          },
+                          "Removing IdP group mapping..."
+                        )
+                      }
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <select
+                    aria-label="IdP provider"
+                    value={ssoProvider}
+                    onChange={(e) => setSsoProvider(e.target.value as IdentityProviderKind)}
+                    style={inputStyle}
+                  >
+                    <option value="entra_id">Microsoft Entra ID</option>
+                    <option value="okta">Okta</option>
+                    <option value="google_workspace">Google Workspace</option>
+                    <option value="oidc">Generic OIDC</option>
+                  </select>
+                  <input
+                    type="text"
+                    placeholder="External Group Object ID"
+                    value={ssoGroupId}
+                    onChange={(e) => setSsoGroupId(e.target.value)}
+                    style={inputStyle}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Group Name (e.g. SG-Clerks)"
+                    value={ssoGroupName}
+                    onChange={(e) => setSsoGroupName(e.target.value)}
+                    style={inputStyle}
+                  />
+                  <select
+                    aria-label="Mapped workspace role"
+                    value={ssoTargetRoleId}
+                    onChange={(e) => setSsoTargetRoleId(e.target.value)}
+                    style={inputStyle}
+                  >
+                    {workspace.roles.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    style={primaryBtnStyle}
+                    onClick={async () => {
+                      if (!ssoGroupId.trim() || !ssoGroupName.trim()) return;
+                      const nextMapping: IdentityGroupMapping = {
+                        id: `idp-${Date.now().toString(36)}`,
+                        provider: ssoProvider,
+                        externalGroupId: ssoGroupId.trim(),
+                        externalGroupName: ssoGroupName.trim(),
+                        targetRoleId: ssoTargetRoleId || workspace.roles[0].id,
+                        priority: 100,
+                      };
+                      await runMutation(
+                        "sync_identity_groups",
+                        {
+                          mappings: [
+                            ...(workspace.tenant.identityGroupMappings ?? []),
+                            nextMapping,
+                          ],
+                        },
+                        "Saving SSO group mapping..."
+                      );
+                      setSsoGroupId("");
+                      setSsoGroupName("");
+                    }}
+                  >
+                    + Bind IdP Group
+                  </button>
+                </div>
+
+                {activeDoc && activeStage ? (
+                  <details style={{ marginTop: 6 }}>
+                    <summary style={{ fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+                      Preview Signed Off-App Approval Card (Teams / Slack / Email JSON)
+                    </summary>
+                    <pre
+                      style={{
+                        marginTop: 8,
+                        padding: 10,
+                        borderRadius: 8,
+                        border: "1px solid var(--ow-border, #e2e8f0)",
+                        fontSize: 11,
+                        overflowX: "auto",
+                      }}
+                    >
+                      {JSON.stringify(
+                        buildApprovalCardPayloads({
+                          doc: activeDoc,
+                          stage: activeStage,
+                          approveUrl: "https://app.example.gov/api/action-tokens/execute?decision=approved",
+                          rejectUrl: "https://app.example.gov/api/action-tokens/execute?decision=rejected",
+                          viewUrl: "https://app.example.gov/open-workflow/app",
+                        }).teamsAdaptiveCard,
+                        null,
+                        2
+                      )}
+                    </pre>
+                  </details>
+                ) : null}
               </div>
             </section>
           ) : null}

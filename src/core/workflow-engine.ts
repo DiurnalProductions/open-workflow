@@ -1,4 +1,5 @@
 import type { PublicMirrorAdapter, WorkflowBackendAdapter } from "../adapters/types";
+import { verifySignedActionToken, type ActionDecisionType } from "./action-tokens";
 import {
   computeRevisionHash,
   computeSignatureDigest,
@@ -8,6 +9,11 @@ import {
   type ChainVerificationResult,
 } from "./audit-ledger";
 import { computeDocumentDiff } from "./diff";
+import {
+  resolveRoleFromIdentityGroups,
+  type ExternalIdentityClaims,
+  type IdentitySyncResult,
+} from "./identity-sync";
 import { DocumentImporterRegistry, type DocumentImporter } from "./importers";
 import {
   addBusinessHours,
@@ -2278,7 +2284,17 @@ export class WorkflowEngine {
   async updateTenantSettings(input: {
     tenantId: string;
     actorUid: string;
-    patch: Partial<Pick<Tenant, "name" | "publicPortalEnabled" | "publicPortalTitle" | "publicPortalDescription" | "githubMirror">>;
+    patch: Partial<
+      Pick<
+        Tenant,
+        | "name"
+        | "publicPortalEnabled"
+        | "publicPortalTitle"
+        | "publicPortalDescription"
+        | "githubMirror"
+        | "identityGroupMappings"
+      >
+    >;
   }): Promise<Tenant> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     assertPermission(actor.member, actor.role, "tenant:manage");
@@ -2291,6 +2307,110 @@ export class WorkflowEngine {
     };
     await this.backend.saveTenant(updated);
     return updated;
+  }
+
+  async syncExternalIdentityMember(input: {
+    tenantId: string;
+    actorUid: string;
+    claims: ExternalIdentityClaims;
+    fallbackRoleId?: string;
+  }): Promise<IdentitySyncResult> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "users:manage") &&
+      !hasPermission(actor.member, actor.role, "tenant:manage")
+    ) {
+      assertPermission(actor.member, actor.role, "users:manage");
+    }
+
+    const [tenant, roles, existing] = await Promise.all([
+      this.backend.getTenant(input.tenantId),
+      this.backend.listRoles(input.tenantId),
+      this.backend.getMember(input.tenantId, input.claims.uid),
+    ]);
+    if (!tenant) {
+      throw new Error(`Tenant "${input.tenantId}" not found`);
+    }
+
+    const fallback =
+      input.fallbackRoleId ||
+      roles.find((r) => r.uiProfile === "basic")?.id ||
+      roles[0]?.id ||
+      "basic_viewer";
+
+    const { roleId, matchedMapping } = resolveRoleFromIdentityGroups(
+      input.claims.groups,
+      input.claims.provider,
+      tenant.identityGroupMappings ?? [],
+      fallback
+    );
+
+    const resolvedRole = roles.some((r) => r.id === roleId) ? roleId : fallback;
+
+    if (!existing) {
+      const created: TenantMember = {
+        uid: input.claims.uid,
+        email: input.claims.email,
+        displayName: input.claims.displayName,
+        title: input.claims.title,
+        roleId: resolvedRole,
+        joinedAt: nowIso(),
+      };
+      await this.backend.saveMember(input.tenantId, created);
+      return { member: created, action: "created", matchedMapping };
+    }
+
+    const roleChanged = existing.roleId !== resolvedRole;
+    const updated: TenantMember = {
+      ...existing,
+      email: input.claims.email,
+      displayName: input.claims.displayName,
+      title: input.claims.title ?? existing.title,
+      roleId: resolvedRole,
+    };
+    if (roleChanged || existing.email !== input.claims.email || existing.displayName !== input.claims.displayName) {
+      await this.backend.saveMember(input.tenantId, updated);
+    }
+    return {
+      member: updated,
+      action: roleChanged ? "role_updated" : "unchanged",
+      matchedMapping,
+    };
+  }
+
+  async executeSignedDecisionToken(input: {
+    token: string;
+    secret: string;
+    decision: ActionDecisionType;
+    note: string;
+    attestationStatement?: string;
+    nowMs?: number;
+  }): Promise<WorkflowDocument> {
+    const payload = await verifySignedActionToken(input.token, input.secret, input.nowMs);
+    if (!payload.allowedDecisions.includes(input.decision)) {
+      throw new Error(`Decision "${input.decision}" is not permitted by this signed token`);
+    }
+
+    const { doc } = await this.getDocAndWorkflow(payload.tenantId, payload.documentId);
+    if (doc.currentStageId !== payload.stageId) {
+      throw new Error(
+        `Document has already moved past stage "${payload.stageId}" (currently "${doc.currentStageId}")`
+      );
+    }
+    if (doc.approvals.some((a) => a.actionTokenNonce === payload.nonce)) {
+      throw new Error("Action token has already been used");
+    }
+
+    return this.recordDecision({
+      tenantId: payload.tenantId,
+      documentId: payload.documentId,
+      actorUid: payload.actorUid,
+      decision: input.decision,
+      note: input.note,
+      branchStageId: payload.branchStageId,
+      attestationStatement: input.attestationStatement,
+      actionTokenNonce: payload.nonce,
+    });
   }
 
   getRecommendedUiProfile(actor: ActorResolution): UiProfile {

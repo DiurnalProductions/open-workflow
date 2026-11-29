@@ -6,6 +6,8 @@ export * from "./core/workflow-engine";
 export * from "./core/workflow-diagnostics";
 export * from "./core/exporters";
 export * from "./core/importers";
+export * from "./core/identity-sync";
+export * from "./core/action-tokens";
 export type { WorkflowBackendAdapter, PublicMirrorAdapter } from "./adapters/types";
 export { InMemoryWorkflowAdapter } from "./adapters/memory-adapter";
 export {

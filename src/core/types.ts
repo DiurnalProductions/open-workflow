@@ -27,6 +27,17 @@ export type UiProfile = "admin" | "counsel" | "legislator" | "basic" | "public";
 
 export type TenantDomain = "government" | "corporate" | "household" | "custom";
 
+export type IdentityProviderKind = "entra_id" | "okta" | "google_workspace" | "oidc";
+
+export interface IdentityGroupMapping {
+  id: string;
+  provider: IdentityProviderKind;
+  externalGroupId: string;
+  externalGroupName: string;
+  targetRoleId: string;
+  priority: number;
+}
+
 export interface Tenant {
   id: string;
   name: string;
@@ -38,6 +49,7 @@ export interface Tenant {
   createdAt: string;
   updatedAt: string;
   ownerUid: string;
+  identityGroupMappings?: IdentityGroupMapping[];
   githubMirror?: {
     enabled: boolean;
     owner: string;

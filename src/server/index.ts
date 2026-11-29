@@ -6,11 +6,18 @@ import { JsonFileWorkflowAdapter, loadPluginsFromDirectory } from "../adapters/f
 import { HttpWorkflowAdapter } from "../adapters/http-adapter";
 import { InMemoryWorkflowAdapter } from "../adapters/memory-adapter";
 import type { WorkflowBackendAdapter } from "../adapters/types";
+import {
+  buildApprovalCardPayloads,
+  createSignedActionToken,
+  type ActionDecisionType,
+} from "../core/action-tokens";
+import type { ExternalIdentityClaims } from "../core/identity-sync";
 import { PermissionDeniedError } from "../core/permissions";
 import type {
   DocumentRevision,
   DocumentSection,
   DocumentTemplate,
+  IdentityGroupMapping,
   OpenWorkflowPluginManifest,
   Permission,
   PublicRelease,
@@ -516,6 +523,22 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
               revoke: payload.revoke as Permission[] | undefined,
             });
             break;
+          case "update_tenant_settings":
+            await engine.updateTenantSettings({
+              tenantId,
+              actorUid,
+              patch: payload.patch as Partial<Tenant>,
+            });
+            break;
+          case "sync_identity_groups":
+            await engine.updateTenantSettings({
+              tenantId,
+              actorUid,
+              patch: {
+                identityGroupMappings: payload.mappings as IdentityGroupMapping[],
+              },
+            });
+            break;
           case "install_plugin": {
             const manifest = payload.manifestUrl
               ? await PluginRegistry.loadManifestFromUrl(String(payload.manifestUrl))
@@ -557,6 +580,98 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
           availableTenants: await listAllTenants(),
           workspace: updatedWs,
         });
+        return;
+      }
+
+      if (pathname === "/api/identity/sync" && method === "POST") {
+        if (!checkApiAuth(req)) {
+          sendJson(res, 401, { error: "Unauthorized" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const tenantId = String(body.tenantId || defaultTenantId);
+        const ws = await engine.getTenantWorkspace(tenantId);
+        const actorUid = String(body.actorUid || resolveUserUid(ws, req));
+        const result = await engine.syncExternalIdentityMember({
+          tenantId,
+          actorUid,
+          claims: body.claims as ExternalIdentityClaims,
+          fallbackRoleId: body.fallbackRoleId ? String(body.fallbackRoleId) : undefined,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const actionSecret =
+        options.apiToken ||
+        process.env.OPEN_WORKFLOW_ACTION_TOKEN_SECRET ||
+        "open-workflow-dev-signing-secret";
+
+      if (pathname === "/api/action-tokens" && method === "POST") {
+        if (!checkApiAuth(req)) {
+          sendJson(res, 401, { error: "Unauthorized" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const tenantId = String(body.tenantId || defaultTenantId);
+        const documentId = String(body.documentId || "");
+        const actorUid = String(body.actorUid || "");
+        const ttlMinutes = Number(body.ttlMinutes ?? 1440);
+        const ws = await engine.getTenantWorkspace(tenantId);
+        const doc = ws.documents.find((d) => d.id === documentId);
+        if (!doc) {
+          sendJson(res, 404, { error: "Document not found" });
+          return;
+        }
+        const wf = ws.workflows.find((w) => w.id === doc.workflowId);
+        const stage = wf?.stages.find((s) => s.id === doc.currentStageId);
+        if (!stage) {
+          sendJson(res, 404, { error: "Stage not found" });
+          return;
+        }
+        const nonce = `nonce-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        const exp = Date.now() + ttlMinutes * 60_000;
+        const basePayload = {
+          tenantId,
+          documentId,
+          actorUid,
+          stageId: doc.currentStageId,
+          branchStageId: body.branchStageId ? String(body.branchStageId) : undefined,
+          exp,
+          nonce,
+        };
+        const approveToken = await createSignedActionToken(
+          { ...basePayload, allowedDecisions: ["approved"] },
+          actionSecret
+        );
+        const rejectToken = await createSignedActionToken(
+          { ...basePayload, allowedDecisions: ["rejected", "changes_requested"] },
+          actionSecret
+        );
+        const origin = String(body.baseUrl || `http://${host}:${port}`);
+        const cards = buildApprovalCardPayloads({
+          doc,
+          stage,
+          approveUrl: `${origin}/api/action-tokens/execute?token=${encodeURIComponent(approveToken)}&decision=approved`,
+          rejectUrl: `${origin}/api/action-tokens/execute?token=${encodeURIComponent(rejectToken)}&decision=rejected`,
+          viewUrl: `${origin}/?tenantId=${encodeURIComponent(tenantId)}&doc=${encodeURIComponent(doc.id)}`,
+        });
+        sendJson(res, 200, { approveToken, rejectToken, cards });
+        return;
+      }
+
+      if (pathname === "/api/action-tokens/execute" && method === "POST") {
+        const body = await readJsonBody(req);
+        const updatedDoc = await engine.executeSignedDecisionToken({
+          token: String(body.token || ""),
+          secret: actionSecret,
+          decision: String(body.decision || "approved") as ActionDecisionType,
+          note: String(body.note || "Executed via signed approval card"),
+          attestationStatement: body.attestationStatement
+            ? String(body.attestationStatement)
+            : undefined,
+        });
+        sendJson(res, 200, { document: updatedDoc });
         return;
       }
 
