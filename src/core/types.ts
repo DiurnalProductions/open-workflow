@@ -324,6 +324,61 @@ export interface DocumentTemplate {
   updatedAt: string;
 }
 
+export type WidgetSlot =
+  | "document_header"
+  | "document_sidebar"
+  | "document_footer"
+  | "public_banner";
+
+export interface DeclarativeWidgetDefinition {
+  id: string;
+  title: string;
+  description?: string;
+  slot: WidgetSlot;
+  kind:
+    | "metric_formula"
+    | "checklist"
+    | "callout"
+    | "a2ui_surface"
+    | "metadata_inspector";
+  visibleToProfiles?: UiProfile[];
+  requiredPermissions?: Permission[];
+  config: Record<string, unknown>;
+}
+
+export interface DeclarativeExporterDefinition {
+  formatId: string;
+  label: string;
+  extension: string;
+  mimeType: string;
+  template: string;
+}
+
+export interface PluginGenUIIntent {
+  id: string;
+  keywords: string[];
+  summary: string;
+  checklistItems?: string[];
+  draftSnippet?: string;
+}
+
+export interface OpenWorkflowPluginManifest {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author?: string;
+  domain?: TenantDomain;
+  enabled: boolean;
+  source?: "builtin" | "url" | "custom" | "filesystem";
+  workflows?: WorkflowDefinition[];
+  documentTemplates?: DocumentTemplate[];
+  roles?: RoleDefinition[];
+  widgets?: DeclarativeWidgetDefinition[];
+  exportFormats?: DeclarativeExporterDefinition[];
+  genuiIntents?: PluginGenUIIntent[];
+}
+
 export interface TenantWorkspaceState {
   tenant: Tenant;
   roles: RoleDefinition[];
@@ -333,6 +388,7 @@ export interface TenantWorkspaceState {
   documents: WorkflowDocument[];
   revisionsByDocument: Record<string, DocumentRevision[]>;
   publicReleases: PublicRelease[];
+  installedPlugins: OpenWorkflowPluginManifest[];
 }
 
 export interface PublicPortalData {
@@ -341,9 +397,10 @@ export interface PublicPortalData {
     "id" | "name" | "slug" | "domain" | "publicPortalEnabled" | "publicPortalTitle" | "publicPortalDescription"
   >;
   releases: PublicRelease[];
+  publicWidgets?: DeclarativeWidgetDefinition[];
 }
 
-export type ExportFormat = "pdf" | "docx" | "md" | "txt" | "html" | "json";
+export type ExportFormat = "pdf" | "docx" | "md" | "txt" | "html" | "json" | (string & {});
 
 export interface ExportOptions {
   mode: "clean" | "redlined";
@@ -372,4 +429,48 @@ export const ActorContextSchema = z.object({
   uid: z.string().min(1),
   email: z.string().email().optional(),
   displayName: z.string().min(1).optional(),
+});
+
+export const DeclarativeWidgetSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  slot: z.enum(["document_header", "document_sidebar", "document_footer", "public_banner"]),
+  kind: z.enum(["metric_formula", "checklist", "callout", "a2ui_surface", "metadata_inspector"]),
+  visibleToProfiles: z.array(z.enum(["admin", "counsel", "legislator", "basic", "public"])).optional(),
+  requiredPermissions: z.array(PermissionSchema).optional(),
+  config: z.record(z.unknown()),
+});
+
+export const DeclarativeExporterSchema = z.object({
+  formatId: z.string().min(1),
+  label: z.string().min(1),
+  extension: z.string().min(1),
+  mimeType: z.string().min(1),
+  template: z.string().min(1),
+});
+
+export const PluginGenUIIntentSchema = z.object({
+  id: z.string().min(1),
+  keywords: z.array(z.string().min(1)).min(1),
+  summary: z.string().min(1),
+  checklistItems: z.array(z.string()).optional(),
+  draftSnippet: z.string().optional(),
+});
+
+export const PluginManifestSchema = z.object({
+  id: z.string().min(1).regex(/^[a-z0-9._-]+$/i),
+  name: z.string().min(1),
+  version: z.string().min(1),
+  description: z.string().min(1),
+  author: z.string().optional(),
+  domain: z.enum(["government", "corporate", "household", "custom"]).optional(),
+  enabled: z.boolean().default(true),
+  source: z.enum(["builtin", "url", "custom", "filesystem"]).optional(),
+  workflows: z.array(z.any()).optional(),
+  documentTemplates: z.array(z.any()).optional(),
+  roles: z.array(z.any()).optional(),
+  widgets: z.array(DeclarativeWidgetSchema).optional(),
+  exportFormats: z.array(DeclarativeExporterSchema).optional(),
+  genuiIntents: z.array(PluginGenUIIntentSchema).optional(),
 });

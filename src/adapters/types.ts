@@ -1,6 +1,7 @@
 import type {
   DocumentRevision,
   DocumentTemplate,
+  OpenWorkflowPluginManifest,
   PublicRelease,
   RoleDefinition,
   Tenant,
@@ -46,6 +47,10 @@ export interface WorkflowBackendAdapter {
   getPublicRelease(tenantId: string, documentId: string): Promise<PublicRelease | null>;
   savePublicRelease(tenantId: string, release: PublicRelease): Promise<void>;
   deletePublicRelease(tenantId: string, documentId: string): Promise<void>;
+
+  listPlugins(tenantId: string): Promise<OpenWorkflowPluginManifest[]>;
+  savePlugin(tenantId: string, plugin: OpenWorkflowPluginManifest): Promise<void>;
+  deletePlugin(tenantId: string, pluginId: string): Promise<void>;
 
   seedWorkspace?(state: TenantWorkspaceState): Promise<void>;
 }

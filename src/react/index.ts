@@ -6,6 +6,13 @@ export {
 } from "./OpenWorkflowStudio";
 export { PublicPortalView, type PublicPortalViewProps } from "./PublicPortalView";
 export {
+  PluginWidgetSlot,
+  buildCatalogWithPlugins,
+  type PluginWidgetSlotProps,
+  type ReactCodePlugin,
+  type ReactPluginWidget,
+} from "./PluginWidgetSlot";
+export {
   OPEN_WORKFLOW_COMPONENTS,
   openWorkflowCatalog,
 } from "../a2ui/catalog";

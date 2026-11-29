@@ -1,6 +1,7 @@
 import type {
   DocumentRevision,
   DocumentTemplate,
+  OpenWorkflowPluginManifest,
   PublicRelease,
   RoleDefinition,
   Tenant,
@@ -20,6 +21,7 @@ interface MemoryBucket {
   documents: Map<string, WorkflowDocument>;
   revisions: Map<string, DocumentRevision[]>;
   publicReleases: Map<string, PublicRelease>;
+  plugins: Map<string, OpenWorkflowPluginManifest>;
 }
 
 interface SerializedState {
@@ -32,6 +34,7 @@ interface SerializedState {
     documents: WorkflowDocument[];
     revisions: Array<[string, DocumentRevision[]]>;
     publicReleases: PublicRelease[];
+    plugins?: OpenWorkflowPluginManifest[];
   }>;
 }
 
@@ -60,6 +63,7 @@ export class InMemoryWorkflowAdapter implements WorkflowBackendAdapter {
           documents: new Map(entry.documents.map((d) => [d.id, d])),
           revisions: new Map(entry.revisions),
           publicReleases: new Map(entry.publicReleases.map((p) => [p.documentId, p])),
+          plugins: new Map((entry.plugins ?? []).map((p) => [p.id, p])),
         });
       }
     } catch {
@@ -80,6 +84,7 @@ export class InMemoryWorkflowAdapter implements WorkflowBackendAdapter {
           documents: Array.from(b.documents.values()),
           revisions: Array.from(b.revisions.entries()),
           publicReleases: Array.from(b.publicReleases.values()),
+          plugins: Array.from(b.plugins.values()),
         })),
       };
       window.localStorage.setItem(this.storageKey, JSON.stringify(payload));
@@ -114,6 +119,7 @@ export class InMemoryWorkflowAdapter implements WorkflowBackendAdapter {
         documents: new Map(),
         revisions: new Map(),
         publicReleases: new Map(),
+        plugins: new Map(),
       });
     }
     this.persist();
@@ -262,6 +268,22 @@ export class InMemoryWorkflowAdapter implements WorkflowBackendAdapter {
     this.persist();
   }
 
+  async listPlugins(tenantId: string): Promise<OpenWorkflowPluginManifest[]> {
+    return Array.from(this.requireBucket(tenantId).plugins.values()).map((p) =>
+      structuredClone(p)
+    );
+  }
+
+  async savePlugin(tenantId: string, plugin: OpenWorkflowPluginManifest): Promise<void> {
+    this.requireBucket(tenantId).plugins.set(plugin.id, structuredClone(plugin));
+    this.persist();
+  }
+
+  async deletePlugin(tenantId: string, pluginId: string): Promise<void> {
+    this.requireBucket(tenantId).plugins.delete(pluginId);
+    this.persist();
+  }
+
   async seedWorkspace(state: TenantWorkspaceState): Promise<void> {
     await this.saveTenant(state.tenant);
     const bucket = this.requireBucket(state.tenant.id);
@@ -279,6 +301,42 @@ export class InMemoryWorkflowAdapter implements WorkflowBackendAdapter {
     bucket.publicReleases = new Map(
       state.publicReleases.map((p) => [p.documentId, structuredClone(p)])
     );
+    bucket.plugins = new Map(
+      (state.installedPlugins ?? []).map((p) => [p.id, structuredClone(p)])
+    );
     this.persist();
+  }
+
+  exportSnapshot(): SerializedState {
+    return {
+      tenants: Array.from(this.buckets.values()).map((b) => ({
+        tenant: structuredClone(b.tenant),
+        roles: Array.from(b.roles.values()).map((r) => structuredClone(r)),
+        members: Array.from(b.members.values()).map((m) => structuredClone(m)),
+        workflows: Array.from(b.workflows.values()).map((w) => structuredClone(w)),
+        templates: Array.from(b.templates.values()).map((t) => structuredClone(t)),
+        documents: Array.from(b.documents.values()).map((d) => structuredClone(d)),
+        revisions: Array.from(b.revisions.entries()).map(([k, v]) => [k, structuredClone(v)]),
+        publicReleases: Array.from(b.publicReleases.values()).map((p) => structuredClone(p)),
+        plugins: Array.from(b.plugins.values()).map((p) => structuredClone(p)),
+      })),
+    };
+  }
+
+  importSnapshot(snapshot: SerializedState): void {
+    this.buckets.clear();
+    for (const entry of snapshot.tenants) {
+      this.buckets.set(entry.tenant.id, {
+        tenant: structuredClone(entry.tenant),
+        roles: new Map(entry.roles.map((r) => [r.id, structuredClone(r)])),
+        members: new Map(entry.members.map((m) => [m.uid, structuredClone(m)])),
+        workflows: new Map(entry.workflows.map((w) => [w.id, structuredClone(w)])),
+        templates: new Map(entry.templates.map((t) => [t.id, structuredClone(t)])),
+        documents: new Map(entry.documents.map((d) => [d.id, structuredClone(d)])),
+        revisions: new Map(entry.revisions.map(([k, v]) => [k, structuredClone(v)])),
+        publicReleases: new Map(entry.publicReleases.map((p) => [p.documentId, structuredClone(p)])),
+        plugins: new Map((entry.plugins ?? []).map((p) => [p.id, structuredClone(p)])),
+      });
+    }
   }
 }

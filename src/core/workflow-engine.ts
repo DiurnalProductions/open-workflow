@@ -8,28 +8,30 @@ import {
   canVoteAtStage,
   hasPermission,
 } from "./permissions";
-import type {
-  ApprovalRecord,
-  DocumentComment,
-  DocumentRevision,
-  DocumentSection,
-  DocumentTemplate,
-  Permission,
-  ProposedAmendment,
-  PublicPortalData,
-  PublicRelease,
-  RoleDefinition,
-  Tenant,
-  TenantMember,
-  TenantWorkspaceState,
-  TransitionCondition,
-  UiProfile,
-  VoteBallot,
-  VoteSession,
-  WorkflowDefinition,
-  WorkflowDocument,
-  WorkflowStage,
-  WorkflowTransition,
+import {
+  PluginManifestSchema,
+  type ApprovalRecord,
+  type DocumentComment,
+  type DocumentRevision,
+  type DocumentSection,
+  type DocumentTemplate,
+  type OpenWorkflowPluginManifest,
+  type Permission,
+  type ProposedAmendment,
+  type PublicPortalData,
+  type PublicRelease,
+  type RoleDefinition,
+  type Tenant,
+  type TenantMember,
+  type TenantWorkspaceState,
+  type TransitionCondition,
+  type UiProfile,
+  type VoteBallot,
+  type VoteSession,
+  type WorkflowDefinition,
+  type WorkflowDocument,
+  type WorkflowStage,
+  type WorkflowTransition,
 } from "./types";
 
 function makeId(prefix: string): string {
@@ -98,13 +100,38 @@ export interface ActorResolution {
   role: RoleDefinition;
 }
 
+export interface WorkflowEngineHookEvent {
+  tenantId: string;
+  action: string;
+  documentId?: string;
+  actorUid: string;
+}
+
+export type WorkflowEngineHook = (event: WorkflowEngineHookEvent) => void | Promise<void>;
+
+export interface WorkflowEngineOptions {
+  pluginHooks?: WorkflowEngineHook[];
+}
+
 export class WorkflowEngine {
   readonly backend: WorkflowBackendAdapter;
   readonly publicMirror?: PublicMirrorAdapter;
+  private readonly pluginHooks: WorkflowEngineHook[];
 
-  constructor(backend: WorkflowBackendAdapter, publicMirror?: PublicMirrorAdapter) {
+  constructor(
+    backend: WorkflowBackendAdapter,
+    publicMirror?: PublicMirrorAdapter,
+    options?: WorkflowEngineOptions
+  ) {
     this.backend = backend;
     this.publicMirror = publicMirror;
+    this.pluginHooks = options?.pluginHooks ?? [];
+  }
+
+  private async emitHook(event: WorkflowEngineHookEvent): Promise<void> {
+    for (const hook of this.pluginHooks) {
+      await hook(event);
+    }
   }
 
   async createTenant(tenant: Tenant): Promise<Tenant> {
@@ -140,6 +167,9 @@ export class WorkflowEngine {
     for (const release of state.publicReleases) {
       await this.backend.savePublicRelease(state.tenant.id, release);
     }
+    for (const plugin of state.installedPlugins ?? []) {
+      await this.backend.savePlugin(state.tenant.id, plugin);
+    }
     return state;
   }
 
@@ -148,14 +178,16 @@ export class WorkflowEngine {
     if (!tenant) {
       throw new Error(`Tenant "${tenantId}" not found`);
     }
-    const [roles, members, workflows, templates, documents, publicReleases] = await Promise.all([
-      this.backend.listRoles(tenantId),
-      this.backend.listMembers(tenantId),
-      this.backend.listWorkflows(tenantId),
-      this.backend.listTemplates(tenantId),
-      this.backend.listDocuments(tenantId),
-      this.backend.listPublicReleases(tenantId),
-    ]);
+    const [roles, members, workflows, templates, documents, publicReleases, installedPlugins] =
+      await Promise.all([
+        this.backend.listRoles(tenantId),
+        this.backend.listMembers(tenantId),
+        this.backend.listWorkflows(tenantId),
+        this.backend.listTemplates(tenantId),
+        this.backend.listDocuments(tenantId),
+        this.backend.listPublicReleases(tenantId),
+        this.backend.listPlugins(tenantId),
+      ]);
 
     const revisionsByDocument: Record<string, DocumentRevision[]> = {};
     for (const doc of documents) {
@@ -172,6 +204,7 @@ export class WorkflowEngine {
       documents: documents.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
       revisionsByDocument,
       publicReleases: publicReleases.filter((r) => r.published),
+      installedPlugins,
     };
   }
 
@@ -1215,7 +1248,15 @@ export class WorkflowEngine {
         releases: [],
       };
     }
-    const releases = await this.backend.listPublicReleases(tenantId);
+    const [releases, installedPlugins] = await Promise.all([
+      this.backend.listPublicReleases(tenantId),
+      this.backend.listPlugins(tenantId),
+    ]);
+    const publicWidgets = installedPlugins
+      .filter((p) => p.enabled)
+      .flatMap((p) => p.widgets ?? [])
+      .filter((w) => w.slot === "public_banner");
+
     return {
       tenant: {
         id: tenant.id,
@@ -1229,7 +1270,94 @@ export class WorkflowEngine {
       releases: releases
         .filter((r) => r.published)
         .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt)),
+      publicWidgets,
     };
+  }
+
+  async installPlugin(input: {
+    tenantId: string;
+    actorUid: string;
+    manifest: OpenWorkflowPluginManifest;
+  }): Promise<OpenWorkflowPluginManifest> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "tenant:manage") &&
+      !hasPermission(actor.member, actor.role, "workflow:design")
+    ) {
+      assertPermission(actor.member, actor.role, "tenant:manage");
+    }
+
+    const parsed = PluginManifestSchema.parse(input.manifest) as OpenWorkflowPluginManifest;
+    const saved: OpenWorkflowPluginManifest = {
+      ...parsed,
+      enabled: parsed.enabled ?? true,
+    };
+
+    await this.backend.savePlugin(input.tenantId, saved);
+
+    for (const role of saved.roles ?? []) {
+      await this.backend.saveRole(input.tenantId, role);
+    }
+    for (const wf of saved.workflows ?? []) {
+      await this.backend.saveWorkflow(input.tenantId, {
+        ...wf,
+        updatedAt: nowIso(),
+      });
+    }
+    for (const tpl of saved.documentTemplates ?? []) {
+      await this.backend.saveTemplate(input.tenantId, {
+        ...tpl,
+        updatedAt: nowIso(),
+      });
+    }
+
+    await this.emitHook({
+      tenantId: input.tenantId,
+      action: "install_plugin",
+      actorUid: input.actorUid,
+    });
+    return saved;
+  }
+
+  async togglePlugin(input: {
+    tenantId: string;
+    actorUid: string;
+    pluginId: string;
+    enabled: boolean;
+  }): Promise<OpenWorkflowPluginManifest> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "tenant:manage") &&
+      !hasPermission(actor.member, actor.role, "workflow:design")
+    ) {
+      assertPermission(actor.member, actor.role, "tenant:manage");
+    }
+    const plugins = await this.backend.listPlugins(input.tenantId);
+    const existing = plugins.find((p) => p.id === input.pluginId);
+    if (!existing) {
+      throw new Error(`Plugin "${input.pluginId}" is not installed`);
+    }
+    const updated: OpenWorkflowPluginManifest = {
+      ...existing,
+      enabled: input.enabled,
+    };
+    await this.backend.savePlugin(input.tenantId, updated);
+    return updated;
+  }
+
+  async uninstallPlugin(input: {
+    tenantId: string;
+    actorUid: string;
+    pluginId: string;
+  }): Promise<void> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "tenant:manage") &&
+      !hasPermission(actor.member, actor.role, "workflow:design")
+    ) {
+      assertPermission(actor.member, actor.role, "tenant:manage");
+    }
+    await this.backend.deletePlugin(input.tenantId, input.pluginId);
   }
 
   async saveWorkflow(input: {

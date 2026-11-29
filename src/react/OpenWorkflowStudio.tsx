@@ -3,7 +3,10 @@ import type { ActionPayload } from "@a2ui/web_core";
 import { LocalRuleGenUIProvider, type GenUIProvider } from "../a2ui/genui-provider";
 import { buildRoleAdaptiveSurfaceMessages } from "../a2ui/surface-composer";
 import { computeDocumentDiff } from "../core/diff";
-import { defaultExporterRegistry } from "../core/exporters";
+import {
+  DocumentExporterRegistry,
+  createDeclarativeExporter,
+} from "../core/exporters";
 import {
   ALL_PERMISSIONS,
   canEditAtStage,
@@ -15,6 +18,7 @@ import type {
   DocumentSection,
   DocumentTemplate,
   ExportFormat,
+  OpenWorkflowPluginManifest,
   Permission,
   RoleDefinition,
   Tenant,
@@ -27,12 +31,19 @@ import type {
   WorkflowTransition,
 } from "../core/types";
 import type { WorkflowEngine } from "../core/workflow-engine";
+import { BUILTIN_PLUGINS } from "../plugins/builtin";
+import { PluginRegistry } from "../plugins/registry";
 import {
   SIMULATED_PERSONA_SCENARIOS,
   runSimulatedPersonaScenario,
   type SimulatedPersonaScenarioId,
 } from "../presets/congressional-demo";
 import { A2uiSurfaceView } from "./A2uiSurfaceView";
+import {
+  PluginWidgetSlot,
+  buildCatalogWithPlugins,
+  type ReactCodePlugin,
+} from "./PluginWidgetSlot";
 
 export type StudioActionHandler = (
   actionName: string,
@@ -51,6 +62,8 @@ export interface OpenWorkflowStudioProps {
   genUIProvider?: GenUIProvider;
   publicPortalHref?: string;
   enablePersonaSimulator?: boolean;
+  codePlugins?: ReactCodePlugin[];
+  availableBuiltinPlugins?: OpenWorkflowPluginManifest[];
 }
 
 type StudioTab =
@@ -58,6 +71,7 @@ type StudioTab =
   | "history"
   | "workflow"
   | "templates"
+  | "plugins"
   | "permissions"
   | "publish";
 
@@ -121,6 +135,8 @@ export function OpenWorkflowStudio({
   genUIProvider,
   publicPortalHref,
   enablePersonaSimulator = true,
+  codePlugins = [],
+  availableBuiltinPlugins = BUILTIN_PLUGINS,
 }: OpenWorkflowStudioProps) {
   const [activeTab, setActiveTab] = useState<StudioTab>("document");
   const [selectedDocId, setSelectedDocId] = useState<string>(
@@ -174,6 +190,9 @@ export function OpenWorkflowStudio({
   const [newTplPrefix, setNewTplPrefix] = useState("DOC");
   const [newTplSectionHeading, setNewTplSectionHeading] = useState("Section 1. Purpose");
   const [newTplSectionBody, setNewTplSectionBody] = useState("");
+
+  const [pluginUrlInput, setPluginUrlInput] = useState("");
+  const [pluginJsonInput, setPluginJsonInput] = useState("");
 
   useEffect(() => {
     setActingUid(currentUserUid);
@@ -250,6 +269,44 @@ export function OpenWorkflowStudio({
     () => genUIProvider ?? new LocalRuleGenUIProvider(),
     [genUIProvider]
   );
+
+  const installedPlugins = useMemo(
+    () => workspace.installedPlugins ?? [],
+    [workspace.installedPlugins]
+  );
+
+  const combinedPlugins = useMemo(
+    () => [...installedPlugins, ...codePlugins],
+    [installedPlugins, codePlugins]
+  );
+
+  const activeCatalog = useMemo(
+    () => (codePlugins.length > 0 ? buildCatalogWithPlugins(codePlugins) : undefined),
+    [codePlugins]
+  );
+
+  const exporterRegistry = useMemo(() => {
+    const reg = new DocumentExporterRegistry();
+    for (const p of installedPlugins) {
+      if (!p.enabled) continue;
+      for (const fmt of p.exportFormats ?? []) {
+        reg.register(createDeclarativeExporter(fmt));
+      }
+    }
+    for (const cp of codePlugins) {
+      if (!cp.enabled) continue;
+      for (const exp of cp.exporters ?? []) {
+        reg.register(exp);
+      }
+    }
+    return reg;
+  }, [installedPlugins, codePlugins]);
+
+  const pluginExtraFormats = useMemo(() => {
+    return exporterRegistry
+      .listFormats()
+      .filter((f) => !["pdf", "docx", "md", "txt", "html", "json"].includes(f.format));
+  }, [exporterRegistry]);
 
   const adaptiveMessages = useMemo(() => {
     if (!activeDoc || !activeWorkflow || !activeMember || !activeRole) return [];
@@ -450,6 +507,28 @@ export function OpenWorkflowStudio({
               patch: payload.patch as Partial<Tenant>,
             });
             break;
+          case "install_plugin":
+            await engine.installPlugin({
+              tenantId,
+              actorUid,
+              manifest: payload.manifest as OpenWorkflowPluginManifest,
+            });
+            break;
+          case "toggle_plugin":
+            await engine.togglePlugin({
+              tenantId,
+              actorUid,
+              pluginId: String(payload.pluginId),
+              enabled: Boolean(payload.enabled),
+            });
+            break;
+          case "uninstall_plugin":
+            await engine.uninstallPlugin({
+              tenantId,
+              actorUid,
+              pluginId: String(payload.pluginId),
+            });
+            break;
           case "simulate_persona":
             await runSimulatedPersonaScenario(
               engine,
@@ -482,7 +561,7 @@ export function OpenWorkflowStudio({
     setErrorMsg(null);
     setBusyMessage(`Exporting ${format.toUpperCase()}...`);
     try {
-      const result = await defaultExporterRegistry.exportDocument(
+      const result = await exporterRegistry.exportDocument(
         format,
         activeDoc,
         activeRevisions,
@@ -526,6 +605,7 @@ export function OpenWorkflowStudio({
         workflow: activeWorkflow,
         member: activeMember,
         role: activeRole,
+        plugins: combinedPlugins,
       });
       setGenUiResult({ summary: res.summary, messages: res.messages });
     } catch (err) {
@@ -543,11 +623,16 @@ export function OpenWorkflowStudio({
   const canEditDoc = canEditAtStage(activeMember, activeRole, activeStage);
   const canRedlineDoc = canRedlineAtStage(activeMember, activeRole, activeStage);
 
+  const canManagePlugins =
+    hasPermission(activeMember, activeRole, "tenant:manage") ||
+    hasPermission(activeMember, activeRole, "workflow:design");
+
   const visibleTabs: Array<{ id: StudioTab; label: string }> = [
     { id: "document", label: "Document & GenUI" },
     { id: "history", label: "History & Diffs" },
     ...(canDesignWorkflow ? [{ id: "workflow" as const, label: "Workflow Designer" }] : []),
     ...(canManageTemplates || canCreateDoc ? [{ id: "templates" as const, label: "Templates" }] : []),
+    ...(canManagePlugins ? [{ id: "plugins" as const, label: `Plugins (${installedPlugins.length})` }] : []),
     ...(canManageUsers ? [{ id: "permissions" as const, label: "Permissions & Users" }] : []),
     ...(canPublishPublic ? [{ id: "publish" as const, label: "Public Publishing" }] : []),
   ];
@@ -772,6 +857,16 @@ export function OpenWorkflowStudio({
               >
                 Create from Template
               </button>
+              <PluginWidgetSlot
+                slot="document_footer"
+                installedPlugins={installedPlugins}
+                codePlugins={codePlugins}
+                uiProfile={activeRole?.uiProfile ?? "basic"}
+                member={activeMember}
+                role={activeRole}
+                document={activeDoc}
+                onA2uiAction={handleA2uiAction}
+              />
             </div>
           ) : null}
 
@@ -834,7 +929,11 @@ export function OpenWorkflowStudio({
                 <div style={{ fontSize: 12, fontWeight: 700, textTransform: "uppercase", color: "#0284c7", marginBottom: 8 }}>
                   A2UI Adaptive Control Surface ({activeRole?.uiProfile ?? "basic"} profile)
                 </div>
-                <A2uiSurfaceView messages={adaptiveMessages} onAction={handleA2uiAction} />
+                <A2uiSurfaceView
+                  messages={adaptiveMessages}
+                  onAction={handleA2uiAction}
+                  catalog={activeCatalog}
+                />
 
                 <form onSubmit={handleAskGenUI} style={{ display: "flex", gap: 8, marginTop: 14, paddingTop: 14, borderTop: "1px solid var(--ow-border, #e2e8f0)" }}>
                   <input
@@ -853,10 +952,25 @@ export function OpenWorkflowStudio({
                 {genUiResult ? (
                   <div style={{ marginTop: 12, padding: 12, borderRadius: 10, border: "1px dashed #0284c7" }}>
                     <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8 }}>{genUiResult.summary}</div>
-                    <A2uiSurfaceView messages={genUiResult.messages} onAction={handleA2uiAction} />
+                    <A2uiSurfaceView
+                      messages={genUiResult.messages}
+                      onAction={handleA2uiAction}
+                      catalog={activeCatalog}
+                    />
                   </div>
                 ) : null}
               </section>
+
+              <PluginWidgetSlot
+                slot="document_header"
+                installedPlugins={installedPlugins}
+                codePlugins={codePlugins}
+                uiProfile={activeRole?.uiProfile ?? "basic"}
+                member={activeMember}
+                role={activeRole}
+                document={activeDoc}
+                onA2uiAction={handleA2uiAction}
+              />
 
               <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 12 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
@@ -883,6 +997,16 @@ export function OpenWorkflowStudio({
                       {(["pdf", "docx", "md", "txt", "html", "json"] as const).map((fmt) => (
                         <button key={fmt} type="button" style={btnStyle} onClick={() => handleExport(fmt)}>
                           {fmt.toUpperCase()}
+                        </button>
+                      ))}
+                      {pluginExtraFormats.map((pf) => (
+                        <button
+                          key={pf.format}
+                          type="button"
+                          style={{ ...btnStyle, borderColor: "#0284c7", color: "#0284c7" }}
+                          onClick={() => handleExport(pf.format)}
+                        >
+                          {pf.label}
                         </button>
                       ))}
                     </div>
@@ -1044,6 +1168,16 @@ export function OpenWorkflowStudio({
                   </div>
                 ) : null}
               </section>
+              <PluginWidgetSlot
+                slot="document_footer"
+                installedPlugins={installedPlugins}
+                codePlugins={codePlugins}
+                uiProfile={activeRole?.uiProfile ?? "basic"}
+                member={activeMember}
+                role={activeRole}
+                document={activeDoc}
+                onA2uiAction={handleA2uiAction}
+              />
             </div>
           ) : null}
 
@@ -1448,6 +1582,192 @@ export function OpenWorkflowStudio({
                   </button>
                 </div>
               ) : null}
+            </section>
+          ) : null}
+
+          {resolvedTab === "plugins" && canManagePlugins ? (
+            <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 18 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
+                  Plugin System &amp; Custom Extensions
+                </h2>
+                <p style={{ margin: "4px 0 0", fontSize: 13, opacity: 0.78 }}>
+                  Install prebuilt workflow packs, custom widgets, GenUI intents, and export formats into this tenant, or load your own JSON plugin manifest.
+                </p>
+              </div>
+
+              <div>
+                <h3 style={{ fontSize: 15, marginBottom: 8 }}>
+                  Installed Tenant Plugins ({installedPlugins.length})
+                </h3>
+                {installedPlugins.length === 0 ? (
+                  <p style={{ fontSize: 13, opacity: 0.75 }}>
+                    No plugins installed in this tenant yet. Pick a pack below or paste a custom plugin manifest.
+                  </p>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {installedPlugins.map((p) => (
+                      <div
+                        key={p.id}
+                        style={{
+                          padding: 12,
+                          borderRadius: 10,
+                          border: "1px solid var(--ow-border, #e2e8f0)",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 10,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>
+                            {p.name} <span style={{ fontSize: 11, opacity: 0.7 }}>v{p.version}</span>
+                          </div>
+                          <div style={{ fontSize: 12, opacity: 0.78 }}>{p.description}</div>
+                          <div style={{ fontSize: 11, opacity: 0.65, marginTop: 4 }}>
+                            Workflows: {p.workflows?.length ?? 0} · Templates: {p.documentTemplates?.length ?? 0} · Widgets: {p.widgets?.length ?? 0} · Exporters: {p.exportFormats?.length ?? 0}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: 8 }}>
+                          <button
+                            type="button"
+                            style={btnStyle}
+                            onClick={() =>
+                              runMutation(
+                                "toggle_plugin",
+                                { pluginId: p.id, enabled: !p.enabled },
+                                `${p.enabled ? "Disabling" : "Enabling"} ${p.name}...`
+                              )
+                            }
+                          >
+                            {p.enabled ? "Disable" : "Enable"}
+                          </button>
+                          <button
+                            type="button"
+                            style={{ ...btnStyle, borderColor: "#b91c1c", color: "#b91c1c" }}
+                            onClick={() =>
+                              runMutation(
+                                "uninstall_plugin",
+                                { pluginId: p.id },
+                                `Removing ${p.name}...`
+                              )
+                            }
+                          >
+                            Uninstall
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <h3 style={{ fontSize: 15, marginBottom: 8 }}>Built-in Plugin Catalog</h3>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 12 }}>
+                  {availableBuiltinPlugins.map((bp) => {
+                    const isInstalled = installedPlugins.some((p) => p.id === bp.id);
+                    return (
+                      <div key={bp.id} style={{ padding: 14, borderRadius: 10, border: "1px solid var(--ow-border, #e2e8f0)", display: "flex", flexDirection: "column", gap: 8 }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", color: "#0284c7" }}>
+                          {bp.domain || "general"} · v{bp.version}
+                        </div>
+                        <div style={{ fontWeight: 700 }}>{bp.name}</div>
+                        <div style={{ fontSize: 12, opacity: 0.78 }}>{bp.description}</div>
+                        <button
+                          type="button"
+                          style={isInstalled ? btnStyle : primaryBtnStyle}
+                          onClick={() =>
+                            runMutation(
+                              "install_plugin",
+                              { manifest: bp },
+                              `Installing ${bp.name}...`
+                            )
+                          }
+                        >
+                          {isInstalled ? "Reinstall / Update Plugin" : "Install Plugin"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div style={{ paddingTop: 12, borderTop: "1px solid var(--ow-border, #e2e8f0)", display: "flex", flexDirection: "column", gap: 10 }}>
+                <h3 style={{ margin: 0, fontSize: 15 }}>Load Custom Plugin from URL or JSON</h3>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    type="url"
+                    aria-label="Plugin manifest URL"
+                    placeholder="https://example.org/my-plugin.json"
+                    value={pluginUrlInput}
+                    onChange={(e) => setPluginUrlInput(e.target.value)}
+                    style={{ ...inputStyle, flex: "1 1 260px" }}
+                  />
+                  <button
+                    type="button"
+                    style={primaryBtnStyle}
+                    onClick={async () => {
+                      if (!pluginUrlInput.trim()) return;
+                      setErrorMsg(null);
+                      try {
+                        const manifest = await PluginRegistry.loadManifestFromUrl(
+                          pluginUrlInput.trim()
+                        );
+                        await runMutation(
+                          "install_plugin",
+                          { manifest },
+                          `Installing ${manifest.name} from URL...`
+                        );
+                        setPluginUrlInput("");
+                      } catch (err) {
+                        setErrorMsg(
+                          err instanceof Error ? err.message : "Failed to load plugin from URL"
+                        );
+                      }
+                    }}
+                  >
+                    Load from URL
+                  </button>
+                </div>
+
+                <textarea
+                  rows={4}
+                  aria-label="Custom plugin JSON manifest"
+                  placeholder='Paste OpenWorkflowPluginManifest JSON ({ "id": "...", "name": "...", "version": "1.0.0", "description": "...", "enabled": true, "widgets": [...] })'
+                  value={pluginJsonInput}
+                  onChange={(e) => setPluginJsonInput(e.target.value)}
+                  style={{ ...inputStyle, fontFamily: "monospace" }}
+                />
+                <button
+                  type="button"
+                  style={{ ...btnStyle, alignSelf: "flex-start" }}
+                  onClick={async () => {
+                    if (!pluginJsonInput.trim()) return;
+                    setErrorMsg(null);
+                    try {
+                      const raw = JSON.parse(pluginJsonInput);
+                      const manifest = PluginRegistry.validateManifest({
+                        ...raw,
+                        source: "custom",
+                      });
+                      await runMutation(
+                        "install_plugin",
+                        { manifest },
+                        `Installing ${manifest.name}...`
+                      );
+                      setPluginJsonInput("");
+                    } catch (err) {
+                      setErrorMsg(
+                        err instanceof Error ? err.message : "Invalid plugin JSON manifest"
+                      );
+                    }
+                  }}
+                >
+                  Install Custom JSON Plugin
+                </button>
+              </div>
             </section>
           ) : null}
 

@@ -2,6 +2,7 @@ import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { computeWordDiff } from "./diff";
 import type {
+  DeclarativeExporterDefinition,
   DocumentRevision,
   ExportFormat,
   ExportOptions,
@@ -533,6 +534,66 @@ export async function exportToJson(
     mimeType: "application/json; charset=utf-8",
     bytes: new TextEncoder().encode(text),
     text,
+  };
+}
+
+export async function exportWithDeclarativeTemplate(
+  def: DeclarativeExporterDefinition,
+  doc: WorkflowDocument,
+  revisions: DocumentRevision[],
+  options: ExportOptions
+): Promise<ExportResult> {
+  const sortedSections = [...doc.sections].sort((a, b) => a.order - b.order);
+  const sectionsText = sortedSections
+    .map((s) => `${s.heading}\n${s.body}`)
+    .join("\n\n");
+  const sectionsXml = sortedSections
+    .map(
+      (s, idx) =>
+        `<section id="${escapeHtml(s.id)}"><num>${idx + 1}</num><heading>${escapeHtml(s.heading)}</heading><content><p>${escapeHtml(s.body)}</p></content></section>`
+    )
+    .join("\n");
+  const historyText = options.includeHistory
+    ? revisions
+        .map(
+          (r) =>
+            `v${r.versionNumber} (${r.timestamp}) ${r.stageName} - ${r.actorName}: ${r.summary}`
+        )
+        .join("\n")
+    : "";
+  const votesText = options.includeVotes
+    ? doc.votes.map((v) => formatVoteSummary(v)).join("\n")
+    : "";
+
+  const text = def.template
+    .replaceAll("{{identifier}}", doc.identifier)
+    .replaceAll("{{title}}", doc.title)
+    .replaceAll("{{subtitle}}", doc.subtitle ?? "")
+    .replaceAll("{{documentType}}", doc.documentType)
+    .replaceAll("{{status}}", doc.status)
+    .replaceAll("{{version}}", String(doc.versionNumber))
+    .replaceAll("{{sections}}", sectionsText)
+    .replaceAll("{{sectionsXml}}", sectionsXml)
+    .replaceAll("{{history}}", historyText)
+    .replaceAll("{{votes}}", votesText)
+    .replaceAll("{{metadataJson}}", JSON.stringify(doc.metadata, null, 2));
+
+  const cleanExt = def.extension.replace(/^\.+/, "");
+  return {
+    filename: `${sanitizeFilename(doc.identifier)}-${options.mode}-v${doc.versionNumber}.${cleanExt}`,
+    mimeType: def.mimeType,
+    bytes: new TextEncoder().encode(text),
+    text,
+  };
+}
+
+export function createDeclarativeExporter(def: DeclarativeExporterDefinition): DocumentExporter {
+  return {
+    format: def.formatId,
+    label: def.label,
+    mimeType: def.mimeType,
+    extension: def.extension,
+    export: (doc, revisions, options) => exportWithDeclarativeTemplate(def, doc, revisions, options),
   };
 }
 

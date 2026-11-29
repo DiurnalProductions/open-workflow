@@ -1,0 +1,160 @@
+{
+  "id": "municipal-ordinance-pack",
+  "name": "Municipal Ordinance & Public Hearing Pack",
+  "version": "1.0.0",
+  "description": "Drop-in plugin adding a City Council Ordinance workflow, Public Notice callout widget, and CSV metadata exporter.",
+  "author": "Diurnal Productions",
+  "domain": "government",
+  "enabled": true,
+  "workflows": [
+    {
+      "id": "wf-municipal-ordinance",
+      "name": "City Council Ordinance Flow",
+      "description": "Sponsor Draft -> City Attorney Review -> Public Hearing & Vote -> Codified Ordinance.",
+      "domain": "government",
+      "version": 1,
+      "isTemplate": true,
+      "createdBy": "plugin:municipal-ordinance-pack",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "stages": [
+        {
+          "id": "drafting",
+          "name": "Council Draft",
+          "description": "Initial municipal ordinance text.",
+          "order": 1,
+          "kind": "draft",
+          "editableByRoles": ["chief_clerk_admin", "bill_sponsor"],
+          "redlineByRoles": ["chief_clerk_admin", "legislative_counsel"],
+          "approverRoles": ["chief_clerk_admin"],
+          "voterRoles": [],
+          "requiredApprovals": 1
+        },
+        {
+          "id": "city_attorney",
+          "name": "City Attorney Review",
+          "description": "Municipal legal compliance review.",
+          "order": 2,
+          "kind": "review",
+          "editableByRoles": ["chief_clerk_admin"],
+          "redlineByRoles": ["chief_clerk_admin", "legislative_counsel"],
+          "approverRoles": ["chief_clerk_admin", "legislative_counsel"],
+          "voterRoles": [],
+          "requiredApprovals": 1
+        },
+        {
+          "id": "council_vote",
+          "name": "Council Public Vote",
+          "description": "Recorded city council vote.",
+          "order": 3,
+          "kind": "vote",
+          "editableByRoles": ["chief_clerk_admin"],
+          "redlineByRoles": [],
+          "approverRoles": ["chief_clerk_admin"],
+          "voterRoles": ["chief_clerk_admin", "committee_chair", "bill_sponsor", "floor_member"],
+          "requiredApprovals": 1,
+          "voteConfig": {
+            "quorumPercent": 50,
+            "passThresholdPercent": 50,
+            "allowAbstain": true,
+            "publicLiveTally": true
+          }
+        },
+        {
+          "id": "codified",
+          "name": "Codified Ordinance",
+          "description": "Adopted into municipal code.",
+          "order": 4,
+          "kind": "terminal",
+          "editableByRoles": [],
+          "redlineByRoles": [],
+          "approverRoles": [],
+          "voterRoles": [],
+          "requiredApprovals": 0
+        }
+      ],
+      "transitions": [
+        {
+          "id": "tr-ord-legal",
+          "label": "Send to City Attorney",
+          "fromStageId": "drafting",
+          "toStageId": "city_attorney",
+          "trigger": "submit",
+          "allowedRoles": ["*"],
+          "autoExecute": true
+        },
+        {
+          "id": "tr-ord-vote",
+          "label": "Schedule Council Vote",
+          "fromStageId": "city_attorney",
+          "toStageId": "council_vote",
+          "trigger": "approve",
+          "allowedRoles": ["*"],
+          "autoExecute": true
+        },
+        {
+          "id": "tr-ord-reject",
+          "label": "Return to Council Draft",
+          "fromStageId": "city_attorney",
+          "toStageId": "drafting",
+          "trigger": "reject",
+          "allowedRoles": ["*"],
+          "autoExecute": true
+        },
+        {
+          "id": "tr-ord-pass",
+          "label": "Codify Ordinance",
+          "fromStageId": "council_vote",
+          "toStageId": "codified",
+          "trigger": "vote_pass",
+          "allowedRoles": ["*"],
+          "autoExecute": true
+        }
+      ]
+    }
+  ],
+  "documentTemplates": [
+    {
+      "id": "tpl-municipal-ordinance",
+      "name": "Municipal Zoning / Code Ordinance",
+      "description": "City ordinance template with recitals, code amendments, and effective date.",
+      "domain": "government",
+      "documentType": "Ordinance",
+      "defaultWorkflowId": "wf-municipal-ordinance",
+      "identifierPrefix": "ORD",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "fields": [
+        { "key": "municipality", "label": "Municipality", "type": "text", "defaultValue": "City of Alexandria" }
+      ],
+      "defaultSections": [
+        {
+          "id": "sec-ord-1",
+          "heading": "Section 1. Findings & Municipal Code Amendment",
+          "body": "Be it ordained by the City Council that Title 4 of the Municipal Code is hereby amended to modernize public notice records.",
+          "order": 1
+        }
+      ]
+    }
+  ],
+  "widgets": [
+    {
+      "id": "w-municipal-hearing-notice",
+      "title": "Municipal Open Meetings Notice",
+      "slot": "document_footer",
+      "kind": "callout",
+      "config": {
+        "message": "Municipal Ordinance Pack active: ensure 7-day public hearing notice prior to Council Public Vote."
+      }
+    }
+  ],
+  "exportFormats": [
+    {
+      "formatId": "csv_summary",
+      "label": "Summary CSV (.csv)",
+      "extension": "csv",
+      "mimeType": "text/csv; charset=utf-8",
+      "template": "identifier,title,status,version\n\"{{identifier}}\",\"{{title}}\",\"{{status}}\",{{version}}"
+    }
+  ]
+}

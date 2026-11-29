@@ -13,6 +13,7 @@ import {
 import type {
   DocumentRevision,
   DocumentTemplate,
+  OpenWorkflowPluginManifest,
   PublicRelease,
   RoleDefinition,
   Tenant,
@@ -37,6 +38,7 @@ export function getTenantCollectionPaths(tenantId: string, rootCollection = "ope
     documents: `${base}/documents`,
     revisions: `${base}/revisions`,
     publicReleases: `${base}/publicReleases`,
+    plugins: `${base}/plugins`,
   };
 }
 
@@ -209,5 +211,18 @@ export class FirebaseClientWorkflowAdapter implements WorkflowBackendAdapter {
 
   async deletePublicRelease(tenantId: string, documentId: string): Promise<void> {
     await deleteDoc(doc(this.db, this.paths(tenantId).publicReleases, documentId));
+  }
+
+  async listPlugins(tenantId: string): Promise<OpenWorkflowPluginManifest[]> {
+    const snap = await getDocs(collection(this.db, this.paths(tenantId).plugins));
+    return snap.docs.map((d) => d.data() as OpenWorkflowPluginManifest);
+  }
+
+  async savePlugin(tenantId: string, plugin: OpenWorkflowPluginManifest): Promise<void> {
+    await setDoc(doc(this.db, this.paths(tenantId).plugins, plugin.id), stripUndefined(plugin));
+  }
+
+  async deletePlugin(tenantId: string, pluginId: string): Promise<void> {
+    await deleteDoc(doc(this.db, this.paths(tenantId).plugins, pluginId));
   }
 }

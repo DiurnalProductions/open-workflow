@@ -503,6 +503,32 @@ service cloud.firestore {
         (!('githubMirrorUrl' in data) || isValidUrl(data.githubMirrorUrl));
     }
 
+    function isValidPlugin(data, pluginId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'name', 'version', 'description', 'enabled', 'author',
+          'domain', 'source', 'workflows', 'documentTemplates', 'roles',
+          'widgets', 'exportFormats', 'genuiIntents'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'name', 'version', 'description', 'enabled'
+        ]) &&
+        isValidStr(data.id, 1, 128) &&
+        data.id == pluginId &&
+        isValidStr(data.name, 1, 200) &&
+        isValidStr(data.version, 1, 40) &&
+        isValidStr(data.description, 0, 4000) &&
+        data.enabled is bool &&
+        isValidOptionalStr(data, 'author', 0, 200) &&
+        (!('domain' in data) || isValidDomain(data.domain)) &&
+        (!('source' in data) || data.source in ['builtin', 'url', 'custom', 'filesystem']) &&
+        (!('workflows' in data) || (data.workflows is list && data.workflows.size() <= 100)) &&
+        (!('documentTemplates' in data) || (data.documentTemplates is list && data.documentTemplates.size() <= 100)) &&
+        (!('roles' in data) || (data.roles is list && data.roles.size() <= 100)) &&
+        (!('widgets' in data) || (data.widgets is list && data.widgets.size() <= 100)) &&
+        (!('exportFormats' in data) || (data.exportFormats is list && data.exportFormats.size() <= 100)) &&
+        (!('genuiIntents' in data) || (data.genuiIntents is list && data.genuiIntents.size() <= 100));
+    }
+
     match /openWorkflowTenants/{tenantId} {
       allow read: if isGlobalAdmin() ||
         (isAuthenticated() && resource.data.ownerUid == request.auth.uid) ||
@@ -595,6 +621,15 @@ service cloud.firestore {
           isValidPublicRelease(request.resource.data, tenantId, documentId) &&
           areImmutableFieldsUnchanged(['documentId', 'tenantId']);
         allow delete: if hasTenantPerm(tenantId, 'public:unpublish');
+      }
+
+      match /plugins/{pluginId} {
+        allow read: if isTenantMember(tenantId) || isTenantOwner(tenantId) || isGlobalAdmin();
+        allow create, update: if tenantExists(tenantId) &&
+          (isGlobalAdmin() || isTenantOwner(tenantId) || hasTenantPerm(tenantId, 'tenant:manage') || hasTenantPerm(tenantId, 'workflow:design')) &&
+          isValidPlugin(request.resource.data, pluginId);
+        allow delete: if tenantExists(tenantId) &&
+          (isGlobalAdmin() || isTenantOwner(tenantId) || hasTenantPerm(tenantId, 'tenant:manage') || hasTenantPerm(tenantId, 'workflow:design'));
       }
     }
 

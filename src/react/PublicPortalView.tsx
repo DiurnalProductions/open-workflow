@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { defaultExporterRegistry } from "../core/exporters";
 import type { ExportFormat, PublicPortalData, PublicRelease } from "../core/types";
+import { PluginWidgetSlot } from "./PluginWidgetSlot";
 
 export interface PublicPortalViewProps {
   data: PublicPortalData;
@@ -89,6 +90,23 @@ export function PublicPortalView({
           </a>
         ) : null}
       </header>
+
+      {data.publicWidgets && data.publicWidgets.length > 0 ? (
+        <PluginWidgetSlot
+          slot="public_banner"
+          installedPlugins={[
+            {
+              id: "public-widgets",
+              name: "Public Portal Widgets",
+              version: "1.0.0",
+              description: "Public widgets",
+              enabled: true,
+              widgets: data.publicWidgets,
+            },
+          ]}
+          uiProfile="public"
+        />
+      ) : null}
 
       <div style={{ display: "grid", gridTemplateColumns: "minmax(250px, 320px) 1fr", gap: 20, alignItems: "start" }}>
         <aside style={{ border: "1px solid var(--ow-border, #cbd5e1)", borderRadius: 12, padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>

@@ -2,6 +2,7 @@ import type { Firestore } from "firebase-admin/firestore";
 import type {
   DocumentRevision,
   DocumentTemplate,
+  OpenWorkflowPluginManifest,
   PublicRelease,
   RoleDefinition,
   Tenant,
@@ -207,5 +208,18 @@ export class FirebaseAdminWorkflowAdapter implements WorkflowBackendAdapter {
 
   async deletePublicRelease(tenantId: string, documentId: string): Promise<void> {
     await this.db.collection(this.paths(tenantId).publicReleases).doc(documentId).delete();
+  }
+
+  async listPlugins(tenantId: string): Promise<OpenWorkflowPluginManifest[]> {
+    const snap = await this.db.collection(this.paths(tenantId).plugins).get();
+    return snap.docs.map((d) => d.data() as OpenWorkflowPluginManifest);
+  }
+
+  async savePlugin(tenantId: string, plugin: OpenWorkflowPluginManifest): Promise<void> {
+    await this.db.collection(this.paths(tenantId).plugins).doc(plugin.id).set(stripUndefined(plugin));
+  }
+
+  async deletePlugin(tenantId: string, pluginId: string): Promise<void> {
+    await this.db.collection(this.paths(tenantId).plugins).doc(pluginId).delete();
   }
 }

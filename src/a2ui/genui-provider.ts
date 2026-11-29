@@ -1,5 +1,6 @@
 import type { ProcessableMessage } from "@a2ui/web_core";
 import type {
+  OpenWorkflowPluginManifest,
   RoleDefinition,
   TenantMember,
   WorkflowDefinition,
@@ -13,6 +14,7 @@ export interface GenUIContext {
   workflow: WorkflowDefinition;
   member: TenantMember;
   role: RoleDefinition;
+  plugins?: OpenWorkflowPluginManifest[];
 }
 
 export interface GenUIResponse {
@@ -31,7 +33,61 @@ export interface GenUIProvider {
 export class LocalRuleGenUIProvider implements GenUIProvider {
   async generateSurface(prompt: string, context: GenUIContext): Promise<GenUIResponse> {
     const q = prompt.trim().toLowerCase();
-    const surfaceId = `genui-prompt-${context.document.id}`;
+    const surfaceId = `genui_prompt_${context.document.id.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+
+    const pluginIntents = (context.plugins ?? [])
+      .filter((p) => p.enabled)
+      .flatMap((p) => p.genuiIntents ?? []);
+
+    const matchedIntent = pluginIntents.find((intent) =>
+      intent.keywords.some((kw) => q.includes(kw.toLowerCase()))
+    );
+
+    if (matchedIntent) {
+      const checklistItems = (matchedIntent.checklistItems ?? []).map((label, idx) => ({
+        id: `plug_chk_${idx}`,
+        label,
+        done: false,
+      }));
+      return {
+        summary: matchedIntent.summary,
+        suggestedDraft: matchedIntent.draftSnippet
+          ? { sectionHeading: "Plugin Suggested Clause", body: matchedIntent.draftSnippet }
+          : undefined,
+        messages: [
+          {
+            version: "1.0",
+            createSurface: { surfaceId, catalogId: OPEN_WORKFLOW_CATALOG_ID },
+          },
+          {
+            version: "1.0",
+            updateComponents: {
+              surfaceId,
+              components: [
+                {
+                  id: "root",
+                  component: "Column",
+                  gap: 10,
+                  children: checklistItems.length > 0 ? ["hdr", "chk"] : ["hdr"],
+                },
+                { id: "hdr", component: "Text", text: matchedIntent.summary, variant: "h2" },
+                ...(checklistItems.length > 0
+                  ? [
+                      {
+                        id: "chk",
+                        component: "GuidedChecklistCard",
+                        title: "Plugin Action Plan",
+                        subtitle: `Matched plugin intent: ${matchedIntent.id}`,
+                        items: checklistItems,
+                      },
+                    ]
+                  : []),
+              ] as never,
+            },
+          },
+        ],
+      };
+    }
 
     if (q.includes("amend") || q.includes("draft") || q.includes("redline") || q.includes("clause")) {
       const targetSection = context.document.sections[0];

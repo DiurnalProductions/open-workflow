@@ -24,6 +24,9 @@
   "files": [
     "dist",
     "firestore.rules",
+    "plugins",
+    "Dockerfile",
+    "docker-compose.yml",
     "LICENSE",
     "README.md"
   ],
@@ -48,10 +51,30 @@
       "import": "./dist/adapters/github.js",
       "require": "./dist/adapters/github.cjs"
     },
+    "./http": {
+      "types": "./dist/adapters/http.d.ts",
+      "import": "./dist/adapters/http.js",
+      "require": "./dist/adapters/http.cjs"
+    },
+    "./node": {
+      "types": "./dist/adapters/node.d.ts",
+      "import": "./dist/adapters/node.js",
+      "require": "./dist/adapters/node.cjs"
+    },
     "./presets": {
       "types": "./dist/presets/index.d.ts",
       "import": "./dist/presets/index.js",
       "require": "./dist/presets/index.cjs"
+    },
+    "./plugins": {
+      "types": "./dist/plugins/index.d.ts",
+      "import": "./dist/plugins/index.js",
+      "require": "./dist/plugins/index.cjs"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js",
+      "require": "./dist/server/index.cjs"
     }
   },
   "main": "./dist/index.cjs",
@@ -60,6 +83,7 @@
   "scripts": {
     "build": "tsup",
     "prepare": "npm run build",
+    "start:server": "node dist/server/index.js",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

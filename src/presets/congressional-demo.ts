@@ -665,6 +665,7 @@ export function createCongressionalDemoSeed(
       [docHr4105.id]: hr4105Revs,
     },
     publicReleases,
+    installedPlugins: [],
   };
 }
 
