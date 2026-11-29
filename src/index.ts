@@ -11,6 +11,7 @@ export * from "./core/action-tokens";
 export * from "./core/search";
 export {
   generateWorkflowFromNaturalLanguage,
+  refineWorkflowFromNaturalLanguage,
   summarizeRevisionDiffPlainEnglish,
   summarizeAmendmentConflictsPlainEnglish,
 } from "./a2ui/workflow-generator";

@@ -217,6 +217,8 @@ export const WorkflowDraftPreviewCardApi = {
     explanation: z.array(z.string()),
     workflowJson: CommonSchemas.DynamicString,
     canInstall: CommonSchemas.DynamicBoolean,
+    documentId: CommonSchemas.DynamicString.optional(),
+    documentIdentifier: CommonSchemas.DynamicString.optional(),
   }),
 };
 

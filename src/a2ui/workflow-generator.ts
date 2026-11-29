@@ -29,10 +29,16 @@ function parseNoticeHours(prompt: string): number | undefined {
 
 function extractParallelBranchNames(prompt: string): [string, string] | null {
   const bothMatch = prompt.match(
-    /(?:both|between)\s+([A-Za-z][A-Za-z\s]{1,28}?)\s+and\s+([A-Za-z][A-Za-z\s]{1,28}?)(?:\s+in\s+parallel|[,.]|$)/i
+    /(?:both|between|split(?:\s+between|\s+to|\s+into)?|fan[- ]?out(?:\s+to)?)\s+([A-Za-z][A-Za-z\s]{1,28}?)\s+and\s+([A-Za-z][A-Za-z\s]{1,28}?)(?:\s+in\s+parallel|[,.]|$)/i
   );
   if (bothMatch) {
     return [bothMatch[1].trim(), bothMatch[2].trim()];
+  }
+  const inParallelMatch = prompt.match(
+    /([A-Za-z][A-Za-z\s]{1,28}?)\s+and\s+([A-Za-z][A-Za-z\s]{1,28}?)\s+in\s+parallel/i
+  );
+  if (inParallelMatch) {
+    return [inParallelMatch[1].trim(), inParallelMatch[2].trim()];
   }
   if (/parallel|dual[- ]?refer/i.test(prompt)) {
     return ["Judiciary Committee", "Appropriations Committee"];
@@ -386,6 +392,369 @@ export function generateWorkflowFromNaturalLanguage(
   }
 
   return { workflow, explanation };
+}
+
+function insertStageBefore(
+  stages: WorkflowStage[],
+  transitions: WorkflowTransition[],
+  anchorStageId: string,
+  newStage: WorkflowStage,
+  edgeLabel: string
+): void {
+  const anchorIndex = stages.findIndex((s) => s.id === anchorStageId);
+  const insertAt = anchorIndex >= 0 ? anchorIndex : stages.length;
+  stages.splice(insertAt, 0, newStage);
+
+  const rewired = transitions.some((t) => {
+    if (t.toStageId === anchorStageId && t.trigger !== "reject" && t.trigger !== "vote_fail") {
+      t.toStageId = newStage.id;
+      return true;
+    }
+    return false;
+  });
+
+  if (!rewired && insertAt > 0) {
+    const prevStage = stages[insertAt - 1];
+    transitions.push({
+      id: `tr_to_${newStage.id}_${Date.now().toString(36)}`,
+      label: edgeLabel,
+      fromStageId: prevStage.id,
+      toStageId: newStage.id,
+      trigger: prevStage.kind === "draft" ? "submit" : "approve",
+      allowedRoles: ["*"],
+      autoExecute: true,
+    });
+  }
+
+  transitions.push({
+    id: `tr_from_${newStage.id}_${Date.now().toString(36)}`,
+    label: `Advance -> ${stages.find((s) => s.id === anchorStageId)?.name ?? anchorStageId}`,
+    fromStageId: newStage.id,
+    toStageId: anchorStageId,
+    trigger: newStage.kind === "draft" ? "submit" : "approve",
+    allowedRoles: ["*"],
+    autoExecute: true,
+  });
+}
+
+function renumberStageOrders(stages: WorkflowStage[]): WorkflowStage[] {
+  const branchIds = new Set<string>();
+  for (const s of stages) {
+    for (const bid of s.parallelBranchStageIds ?? []) {
+      branchIds.add(bid);
+    }
+  }
+  let order = 1;
+  return stages.map((s) => {
+    if (branchIds.has(s.id)) {
+      return { ...s };
+    }
+    const assigned = order++;
+    return { ...s, order: assigned };
+  });
+}
+
+export function refineWorkflowFromNaturalLanguage(
+  existing: WorkflowDefinition,
+  prompt: string
+): { workflow: WorkflowDefinition; explanation: string[] } {
+  const now = new Date().toISOString();
+  const stages: WorkflowStage[] = existing.stages
+    .map((s) => ({
+      ...s,
+      editableByRoles: [...s.editableByRoles],
+      redlineByRoles: [...s.redlineByRoles],
+      approverRoles: [...s.approverRoles],
+      voterRoles: [...s.voterRoles],
+      parallelBranchStageIds: s.parallelBranchStageIds ? [...s.parallelBranchStageIds] : undefined,
+      slaConfig: s.slaConfig ? { ...s.slaConfig } : undefined,
+      voteConfig: s.voteConfig ? { ...s.voteConfig } : undefined,
+    }))
+    .sort((a, b) => a.order - b.order);
+
+  const transitions: WorkflowTransition[] = existing.transitions.map((t) => ({
+    ...t,
+    allowedRoles: [...t.allowedRoles],
+    fanOutStageIds: t.fanOutStageIds ? [...t.fanOutStageIds] : undefined,
+    condition: t.condition ? { ...t.condition } : undefined,
+  }));
+
+  const explanation: string[] = [];
+  const lower = prompt.toLowerCase();
+
+  const findAnchorId = (): string | undefined =>
+    stages.find((s) => s.kind === "vote")?.id ??
+    stages.find((s) => s.kind === "terminal" && !s.id.includes("reject"))?.id ??
+    stages[stages.length - 1]?.id;
+
+  const layoverHours = parseNoticeHours(prompt);
+  if (layoverHours !== undefined && layoverHours > 0) {
+    const existingLayover = stages.find((s) => s.slaConfig?.kind === "mandatory_layover");
+    if (existingLayover && existingLayover.slaConfig) {
+      existingLayover.slaConfig.durationHours = layoverHours;
+      existingLayover.name = `${layoverHours}h Public Notice Layover`;
+      explanation.push(`Updated layover clock to ${layoverHours} hours on "${existingLayover.name}".`);
+    } else {
+      const anchorId = findAnchorId();
+      if (anchorId) {
+        const layoverStage: WorkflowStage = {
+          id: `layover_${Date.now().toString(36)}`,
+          name: `${layoverHours}h Mandatory Layover`,
+          description: `Added mandatory ${layoverHours}-hour notice period.`,
+          order: stages.length,
+          kind: "approval",
+          editableByRoles: ["chief_clerk_admin"],
+          redlineByRoles: [],
+          approverRoles: ["chief_clerk_admin", "committee_chair"],
+          voterRoles: [],
+          requiredApprovals: 1,
+          slaConfig: {
+            durationHours: layoverHours,
+            businessDaysOnly: /business/i.test(prompt),
+            kind: "mandatory_layover",
+          },
+        };
+        insertStageBefore(stages, transitions, anchorId, layoverStage, `Enter ${layoverHours}h Layover`);
+        explanation.push(`Inserted mandatory ${layoverHours}-hour layover stage before "${anchorId}".`);
+      }
+    }
+  }
+
+  const parallelPair = extractParallelBranchNames(prompt);
+  if (parallelPair) {
+    const anchorId = findAnchorId();
+    if (anchorId) {
+      const suffix = Date.now().toString(36).slice(-4);
+      const b1Id = `branch_${slugStageId(parallelPair[0])}_${suffix}`;
+      const b2Id = `branch_${slugStageId(parallelPair[1])}_${suffix}`;
+      const joinId = `join_${suffix}`;
+
+      const branch1: WorkflowStage = {
+        id: b1Id,
+        name: parallelPair[0],
+        description: `Parallel branch: ${parallelPair[0]}.`,
+        order: stages.length,
+        kind: "approval",
+        editableByRoles: ["chief_clerk_admin"],
+        redlineByRoles: ["chief_clerk_admin", "legislative_counsel"],
+        approverRoles: ["chief_clerk_admin", "committee_chair", "legislative_counsel"],
+        voterRoles: [],
+        requiredApprovals: 1,
+      };
+      const branch2: WorkflowStage = {
+        id: b2Id,
+        name: parallelPair[1],
+        description: `Parallel branch: ${parallelPair[1]}.`,
+        order: stages.length,
+        kind: "approval",
+        editableByRoles: ["chief_clerk_admin"],
+        redlineByRoles: ["chief_clerk_admin", "legislative_counsel"],
+        approverRoles: ["chief_clerk_admin", "committee_chair", "legislative_counsel"],
+        voterRoles: [],
+        requiredApprovals: 1,
+      };
+      const joinStage: WorkflowStage = {
+        id: joinId,
+        name: "Parallel Review Join Gate",
+        description: `Synchronizes ${parallelPair[0]} and ${parallelPair[1]} sign-offs.`,
+        order: stages.length,
+        kind: "parallel_join",
+        parallelBranchStageIds: [b1Id, b2Id],
+        joinPolicy: "all",
+        editableByRoles: [],
+        redlineByRoles: [],
+        approverRoles: [],
+        voterRoles: [],
+        requiredApprovals: 1,
+      };
+
+      const incoming = transitions.filter(
+        (t) => t.toStageId === anchorId && t.trigger !== "reject" && t.trigger !== "vote_fail"
+      );
+      const anchorIdx = stages.findIndex((s) => s.id === anchorId);
+      stages.splice(anchorIdx >= 0 ? anchorIdx : stages.length, 0, branch1, branch2, joinStage);
+      for (const tr of incoming) {
+        tr.toStageId = joinId;
+        tr.fanOutStageIds = [b1Id, b2Id];
+      }
+      transitions.push(
+        {
+          id: `tr_join_ok_${suffix}`,
+          label: "Parallel Join Complete",
+          fromStageId: joinId,
+          toStageId: anchorId,
+          trigger: "approve",
+          allowedRoles: ["*"],
+          autoExecute: true,
+        },
+        {
+          id: `tr_join_rej_${suffix}`,
+          label: "Parallel Branch Disapproved -> Return to Start",
+          fromStageId: joinId,
+          toStageId: stages[0].id,
+          trigger: "reject",
+          allowedRoles: ["*"],
+          autoExecute: true,
+        }
+      );
+      explanation.push(
+        `Added parallel branches "${parallelPair[0]}" & "${parallelPair[1]}" synchronized by "${joinStage.name}".`
+      );
+    }
+  }
+
+  const reqMatch = prompt.match(/(?:require|need)\s+(\d+)\s+(?:approval|approvals|sign-offs|signoffs)/i);
+  if (reqMatch) {
+    const count = Math.max(1, Number(reqMatch[1]));
+    for (const s of stages) {
+      if (s.kind === "approval" || s.kind === "review") {
+        s.requiredApprovals = count;
+      }
+    }
+    explanation.push(`Updated required approvals to ${count} across review & approval stages.`);
+  }
+
+  const addStageMatch = prompt.match(
+    /add\s+(?:a\s+|an\s+)?([A-Za-z][A-Za-z\s]{2,32}?)\s+(?:stage|gate|step|review|approval)\b/i
+  );
+  if (addStageMatch && !parallelPair && layoverHours === undefined) {
+    const rawName = addStageMatch[1].trim();
+    if (!/parallel|layover|notice|vote/i.test(rawName)) {
+      const anchorId = findAnchorId();
+      if (anchorId) {
+        const suffix = Date.now().toString(36).slice(-4);
+        const stageKind: WorkflowStage["kind"] = /review/i.test(prompt) ? "review" : "approval";
+        const customStage: WorkflowStage = {
+          id: `${slugStageId(rawName)}_${suffix}`,
+          name: rawName,
+          description: `Added via prompt refinement: ${rawName}.`,
+          order: stages.length,
+          kind: stageKind,
+          editableByRoles: ["chief_clerk_admin"],
+          redlineByRoles: ["chief_clerk_admin", "legislative_counsel"],
+          approverRoles: ["chief_clerk_admin", "legislative_counsel", "committee_chair"],
+          voterRoles: [],
+          requiredApprovals: 1,
+        };
+        insertStageBefore(stages, transitions, anchorId, customStage, `Route to ${rawName}`);
+        transitions.push({
+          id: `tr_rej_${customStage.id}`,
+          label: `Return from ${rawName} to Start`,
+          fromStageId: customStage.id,
+          toStageId: stages[0].id,
+          trigger: "reject",
+          allowedRoles: ["*"],
+          autoExecute: true,
+        });
+        explanation.push(`Inserted stage "${customStage.name}" (${customStage.kind}).`);
+      }
+    }
+  }
+
+  if (/add.*(?:floor vote|roll[- ]?call|board vote|vote)/i.test(prompt) && !stages.some((s) => s.kind === "vote")) {
+    const terminalEnacted =
+      stages.find((s) => s.kind === "terminal" && !s.id.includes("reject")) ??
+      stages[stages.length - 1];
+    const terminalRejected = stages.find((s) => s.kind === "terminal" && s.id.includes("reject"));
+    if (terminalEnacted) {
+      const voteId = `vote_${Date.now().toString(36).slice(-4)}`;
+      const voteStage: WorkflowStage = {
+        id: voteId,
+        name: "Recorded Vote",
+        description: "Recorded quorum roll-call vote.",
+        order: stages.length,
+        kind: "vote",
+        editableByRoles: ["chief_clerk_admin"],
+        redlineByRoles: [],
+        approverRoles: ["chief_clerk_admin"],
+        voterRoles: ["chief_clerk_admin", "committee_chair", "bill_sponsor", "floor_member"],
+        requiredApprovals: 1,
+        voteConfig: {
+          quorumPercent: 50,
+          passThresholdPercent: 50,
+          allowAbstain: true,
+          publicLiveTally: true,
+        },
+      };
+      const anchorIdx = stages.findIndex((s) => s.id === terminalEnacted.id);
+      stages.splice(anchorIdx >= 0 ? anchorIdx : stages.length, 0, voteStage);
+      for (const tr of transitions) {
+        if (tr.toStageId === terminalEnacted.id) {
+          tr.toStageId = voteId;
+        }
+      }
+      transitions.push({
+        id: `tr_vote_pass_${voteId}`,
+        label: "Vote Passed -> Complete",
+        fromStageId: voteId,
+        toStageId: terminalEnacted.id,
+        trigger: "vote_pass",
+        allowedRoles: ["*"],
+        autoExecute: true,
+      });
+      if (terminalRejected) {
+        transitions.push({
+          id: `tr_vote_fail_${voteId}`,
+          label: "Vote Failed -> Rejected",
+          fromStageId: voteId,
+          toStageId: terminalRejected.id,
+          trigger: "vote_fail",
+          allowedRoles: ["*"],
+          autoExecute: true,
+        });
+      }
+      explanation.push("Inserted Recorded Vote gate prior to final enactment.");
+    }
+  }
+
+  if (
+    lower.includes("reject") ||
+    lower.includes("loop back") ||
+    lower.includes("return to draft")
+  ) {
+    const firstStageId = stages[0]?.id;
+    if (firstStageId) {
+      let addedCount = 0;
+      for (const s of stages) {
+        if (
+          (s.kind === "review" || s.kind === "approval" || s.kind === "parallel_join") &&
+          !transitions.some((t) => t.fromStageId === s.id && t.trigger === "reject")
+        ) {
+          transitions.push({
+            id: `tr_rej_${s.id}_${Date.now().toString(36).slice(-4)}`,
+            label: `Disapprove in ${s.name} -> Return`,
+            fromStageId: s.id,
+            toStageId: firstStageId,
+            trigger: "reject",
+            allowedRoles: ["*"],
+            autoExecute: true,
+          });
+          addedCount += 1;
+        }
+      }
+      if (addedCount > 0) {
+        explanation.push(`Added ${addedCount} automatic disapproval return loop(s) to "${stages[0].name}".`);
+      }
+    }
+  }
+
+  const orderedStages = renumberStageOrders(stages);
+  const refined: WorkflowDefinition = {
+    ...existing,
+    version: existing.version + 1,
+    stages: orderedStages,
+    transitions,
+    updatedAt: now,
+  };
+
+  const dryRun = simulateWorkflowDryRun(refined);
+  explanation.push(
+    dryRun.valid
+      ? "Dry-run verified: 0 structural graph errors."
+      : `Dry-run noted ${dryRun.issues.filter((i) => i.severity === "error").length} structural error(s).`
+  );
+
+  return { workflow: refined, explanation };
 }
 
 export function summarizeRevisionDiffPlainEnglish(

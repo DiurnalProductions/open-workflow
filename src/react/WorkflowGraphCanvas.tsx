@@ -1,5 +1,11 @@
 import React, { useMemo, useState } from "react";
-import type { WorkflowDefinition, WorkflowDocument, WorkflowStage } from "../core/types";
+import type {
+  RoleDefinition,
+  WorkflowDefinition,
+  WorkflowDocument,
+  WorkflowStage,
+  WorkflowTransition,
+} from "../core/types";
 import {
   simulateWorkflowDryRun,
   type DocumentDiagnosticReport,
@@ -10,6 +16,9 @@ export interface WorkflowGraphCanvasProps {
   document?: WorkflowDocument;
   diagnostic?: DocumentDiagnosticReport;
   onSelectStage?: (stage: WorkflowStage) => void;
+  editable?: boolean;
+  roles?: RoleDefinition[];
+  onChangeWorkflow?: (next: WorkflowDefinition) => void;
 }
 
 interface PositionedNode {
@@ -26,9 +35,102 @@ export function WorkflowGraphCanvas({
   document,
   diagnostic,
   onSelectStage,
+  editable = false,
+  roles = [],
+  onChangeWorkflow,
 }: WorkflowGraphCanvasProps) {
   const [selectedStageId, setSelectedStageId] = useState<string | null>(null);
   const [showDryRun, setShowDryRun] = useState(false);
+
+  const patchStage = (stageId: string, updater: (prev: WorkflowStage) => WorkflowStage) => {
+    if (!onChangeWorkflow) return;
+    onChangeWorkflow({
+      ...workflow,
+      version: workflow.version + 1,
+      stages: workflow.stages.map((s) => (s.id === stageId ? updater(s) : s)),
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const patchTransition = (
+    transitionId: string,
+    updater: (prev: WorkflowTransition) => WorkflowTransition
+  ) => {
+    if (!onChangeWorkflow) return;
+    onChangeWorkflow({
+      ...workflow,
+      version: workflow.version + 1,
+      transitions: workflow.transitions.map((t) => (t.id === transitionId ? updater(t) : t)),
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const removeTransition = (transitionId: string) => {
+    if (!onChangeWorkflow) return;
+    onChangeWorkflow({
+      ...workflow,
+      version: workflow.version + 1,
+      transitions: workflow.transitions.filter((t) => t.id !== transitionId),
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const addTransitionFromStage = (fromStageId: string) => {
+    if (!onChangeWorkflow || sortedStages.length === 0) return;
+    const fallbackTarget =
+      sortedStages.find((s) => s.id !== fromStageId)?.id ?? sortedStages[0].id;
+    const nextEdge: WorkflowTransition = {
+      id: `tr-${Date.now().toString(36)}`,
+      label: "Route Forward",
+      fromStageId,
+      toStageId: fallbackTarget,
+      trigger: "approve",
+      allowedRoles: ["*"],
+      autoExecute: true,
+    };
+    onChangeWorkflow({
+      ...workflow,
+      version: workflow.version + 1,
+      transitions: [...workflow.transitions, nextEdge],
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const removeStage = (stageId: string) => {
+    if (!onChangeWorkflow || workflow.stages.length <= 1) return;
+    const remainingStages = workflow.stages.filter((s) => s.id !== stageId);
+    const remainingTransitions = workflow.transitions
+      .filter((t) => t.fromStageId !== stageId && t.toStageId !== stageId)
+      .map((t) =>
+        t.fanOutStageIds
+          ? { ...t, fanOutStageIds: t.fanOutStageIds.filter((id) => id !== stageId) }
+          : t
+      );
+    onChangeWorkflow({
+      ...workflow,
+      version: workflow.version + 1,
+      stages: remainingStages.map((s) =>
+        s.parallelBranchStageIds
+          ? { ...s, parallelBranchStageIds: s.parallelBranchStageIds.filter((id) => id !== stageId) }
+          : s
+      ),
+      transitions: remainingTransitions,
+      updatedAt: new Date().toISOString(),
+    });
+    setSelectedStageId(remainingStages[0]?.id ?? null);
+  };
+
+  const toggleStageRole = (
+    stage: WorkflowStage,
+    field: "editableByRoles" | "redlineByRoles" | "approverRoles",
+    roleId: string
+  ) => {
+    const current = stage[field];
+    const next = current.includes(roleId)
+      ? current.filter((r) => r !== roleId)
+      : [...current, roleId];
+    patchStage(stage.id, (prev) => ({ ...prev, [field]: next }));
+  };
 
   const sortedStages = useMemo(
     () => [...workflow.stages].sort((a, b) => a.order - b.order),
@@ -151,22 +253,64 @@ export function WorkflowGraphCanvas({
             Supports parallel fan-out branches, conditional gates, rejection loops, and SLA clocks.
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowDryRun((v) => !v)}
-          style={{
-            padding: "6px 12px",
-            borderRadius: 8,
-            border: "1px solid #0284c7",
-            background: showDryRun ? "#0284c7" : "transparent",
-            color: showDryRun ? "#ffffff" : "#0284c7",
-            fontSize: 12,
-            fontWeight: 700,
-            cursor: "pointer",
-          }}
-        >
-          {showDryRun ? "Hide Dry-Run Simulator" : "Run Dry-Run Simulation"}
-        </button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          {editable && onChangeWorkflow ? (
+            <button
+              type="button"
+              onClick={() => {
+                const newId = `stage-${Date.now().toString(36)}`;
+                const nextOrder = workflow.stages.length + 1;
+                const newStage: WorkflowStage = {
+                  id: newId,
+                  name: `Stage ${nextOrder}`,
+                  description: "Added visually on workflow canvas",
+                  order: nextOrder,
+                  kind: "review",
+                  editableByRoles: ["chief_clerk_admin"],
+                  redlineByRoles: ["chief_clerk_admin", "legislative_counsel"],
+                  approverRoles: ["chief_clerk_admin", "committee_chair"],
+                  voterRoles: [],
+                  requiredApprovals: 1,
+                };
+                onChangeWorkflow({
+                  ...workflow,
+                  version: workflow.version + 1,
+                  stages: [...workflow.stages, newStage],
+                  updatedAt: new Date().toISOString(),
+                });
+                setSelectedStageId(newId);
+              }}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 8,
+                border: "none",
+                background: "#0369a1",
+                color: "#ffffff",
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              + Add Stage Node
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => setShowDryRun((v) => !v)}
+            style={{
+              padding: "6px 12px",
+              borderRadius: 8,
+              border: "1px solid #0284c7",
+              background: showDryRun ? "#0284c7" : "transparent",
+              color: showDryRun ? "#ffffff" : "#0284c7",
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            {showDryRun ? "Hide Dry-Run Simulator" : "Run Dry-Run Simulation"}
+          </button>
+        </div>
       </div>
 
       {diagnostic ? (
@@ -340,6 +484,7 @@ export function WorkflowGraphCanvas({
             return (
               <g
                 key={node.stage.id}
+                data-testid={`workflow-node-${node.stage.id}`}
                 style={{ cursor: "pointer" }}
                 onClick={() => {
                   setSelectedStageId(node.stage.id);
@@ -374,12 +519,299 @@ export function WorkflowGraphCanvas({
       </div>
 
       {inspectedStage ? (
-        <div style={{ padding: 10, borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)", fontSize: 12 }}>
-          <strong>{inspectedStage.name}</strong> ({inspectedStage.kind}): {inspectedStage.description} ·
-          Editable by: <code>{inspectedStage.editableByRoles.join(", ") || "none"}</code> ·
-          Approvers: <code>{inspectedStage.approverRoles.join(", ") || "none"}</code>
-          {inspectedStage.joinPolicy ? ` · Join policy: ${inspectedStage.joinPolicy}` : ""}
-        </div>
+        editable && onChangeWorkflow ? (
+          <div
+            data-testid="workflow-node-editor"
+            style={{
+              padding: 12,
+              borderRadius: 10,
+              border: "1px solid #0284c7",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              fontSize: 12,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <strong>
+                Visual Stage Editor: {inspectedStage.name} (<code>{inspectedStage.id}</code>)
+              </strong>
+              <button
+                type="button"
+                disabled={workflow.stages.length <= 1}
+                onClick={() => removeStage(inspectedStage.id)}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  border: "1px solid #b91c1c",
+                  background: "transparent",
+                  color: "#b91c1c",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: workflow.stages.length <= 1 ? "not-allowed" : "pointer",
+                  opacity: workflow.stages.length <= 1 ? 0.45 : 1,
+                }}
+              >
+                Remove Stage
+              </button>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontWeight: 600 }}>Stage Name</span>
+                <input
+                  type="text"
+                  aria-label="Stage name"
+                  value={inspectedStage.name}
+                  onChange={(e) =>
+                    patchStage(inspectedStage.id, (prev) => ({ ...prev, name: e.target.value }))
+                  }
+                  style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--ow-border, #cbd5e1)", background: "transparent", color: "inherit" }}
+                />
+              </label>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontWeight: 600 }}>Stage Kind</span>
+                <select
+                  aria-label="Stage kind"
+                  value={inspectedStage.kind}
+                  onChange={(e) =>
+                    patchStage(inspectedStage.id, (prev) => ({
+                      ...prev,
+                      kind: e.target.value as WorkflowStage["kind"],
+                    }))
+                  }
+                  style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--ow-border, #cbd5e1)", background: "transparent", color: "inherit" }}
+                >
+                  <option value="draft">Draft</option>
+                  <option value="review">Review / Redline</option>
+                  <option value="approval">Approval Gate</option>
+                  <option value="parallel_join">Parallel Join Gate</option>
+                  <option value="vote">Vote</option>
+                  <option value="publish">Publish</option>
+                  <option value="terminal">Terminal</option>
+                </select>
+              </label>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontWeight: 600 }}>Required Approvals</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  aria-label="Required approvals"
+                  value={inspectedStage.requiredApprovals}
+                  onChange={(e) =>
+                    patchStage(inspectedStage.id, (prev) => ({
+                      ...prev,
+                      requiredApprovals: Math.max(0, Number(e.target.value) || 0),
+                    }))
+                  }
+                  style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--ow-border, #cbd5e1)", background: "transparent", color: "inherit" }}
+                />
+              </label>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontWeight: 600 }}>SLA / Layover Mode</span>
+                <select
+                  aria-label="SLA clock mode"
+                  value={inspectedStage.slaConfig?.kind ?? "none"}
+                  onChange={(e) => {
+                    const mode = e.target.value;
+                    patchStage(inspectedStage.id, (prev) => ({
+                      ...prev,
+                      slaConfig:
+                        mode === "none"
+                          ? undefined
+                          : {
+                              durationHours: prev.slaConfig?.durationHours ?? 48,
+                              businessDaysOnly: prev.slaConfig?.businessDaysOnly ?? false,
+                              kind: mode as "sla_deadline" | "mandatory_layover",
+                            },
+                    }));
+                  }}
+                  style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--ow-border, #cbd5e1)", background: "transparent", color: "inherit" }}
+                >
+                  <option value="none">No Clock</option>
+                  <option value="mandatory_layover">Mandatory Public Layover</option>
+                  <option value="sla_deadline">SLA Deadline</option>
+                </select>
+              </label>
+
+              {inspectedStage.slaConfig ? (
+                <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <span style={{ fontWeight: 600 }}>Clock Hours</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={720}
+                    aria-label="Clock duration hours"
+                    value={inspectedStage.slaConfig.durationHours}
+                    onChange={(e) =>
+                      patchStage(inspectedStage.id, (prev) => ({
+                        ...prev,
+                        slaConfig: prev.slaConfig
+                          ? {
+                              ...prev.slaConfig,
+                              durationHours: Math.max(1, Number(e.target.value) || 1),
+                            }
+                          : undefined,
+                      }))
+                    }
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--ow-border, #cbd5e1)", background: "transparent", color: "inherit" }}
+                  />
+                </label>
+              ) : null}
+
+              {inspectedStage.kind === "parallel_join" ? (
+                <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <span style={{ fontWeight: 600 }}>Parallel Join Policy</span>
+                  <select
+                    aria-label="Parallel join policy"
+                    value={inspectedStage.joinPolicy ?? "all"}
+                    onChange={(e) =>
+                      patchStage(inspectedStage.id, (prev) => ({
+                        ...prev,
+                        joinPolicy: e.target.value as "all" | "any" | "quorum",
+                      }))
+                    }
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--ow-border, #cbd5e1)", background: "transparent", color: "inherit" }}
+                  >
+                    <option value="all">All Parallel Branches</option>
+                    <option value="any">Any Single Branch</option>
+                    <option value="quorum">Quorum of Branches</option>
+                  </select>
+                </label>
+              ) : null}
+            </div>
+
+            {roles.length > 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ fontWeight: 700 }}>Role Permissions on this Stage</div>
+                {(["approverRoles", "editableByRoles", "redlineByRoles"] as const).map((field) => (
+                  <div key={field} style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <span style={{ minWidth: 110, fontWeight: 600, opacity: 0.8 }}>{field}:</span>
+                    {roles.map((r) => {
+                      const active = inspectedStage[field].includes(r.id);
+                      return (
+                        <label key={r.id} style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={active}
+                            onChange={() => toggleStageRole(inspectedStage, field, r.id)}
+                          />
+                          <span>{r.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontWeight: 700 }}>Outgoing Transitions from {inspectedStage.name}</span>
+                <button
+                  type="button"
+                  onClick={() => addTransitionFromStage(inspectedStage.id)}
+                  style={{
+                    padding: "3px 8px",
+                    borderRadius: 6,
+                    border: "1px solid var(--ow-border, #cbd5e1)",
+                    background: "transparent",
+                    fontSize: 11,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  + Add Outgoing Edge
+                </button>
+              </div>
+              {workflow.transitions
+                .filter((t) => t.fromStageId === inspectedStage.id)
+                .map((tr) => (
+                  <div
+                    key={tr.id}
+                    style={{
+                      display: "flex",
+                      gap: 6,
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      padding: 6,
+                      borderRadius: 8,
+                      border: "1px solid var(--ow-border, #e2e8f0)",
+                    }}
+                  >
+                    <input
+                      type="text"
+                      aria-label={`Edge label ${tr.id}`}
+                      value={tr.label}
+                      onChange={(e) =>
+                        patchTransition(tr.id, (prev) => ({ ...prev, label: e.target.value }))
+                      }
+                      style={{ flex: "1 1 150px", padding: "4px 6px", borderRadius: 6, border: "1px solid var(--ow-border, #cbd5e1)", background: "transparent", color: "inherit", fontSize: 12 }}
+                    />
+                    <select
+                      aria-label={`Edge trigger ${tr.id}`}
+                      value={tr.trigger}
+                      onChange={(e) =>
+                        patchTransition(tr.id, (prev) => ({
+                          ...prev,
+                          trigger: e.target.value as WorkflowTransition["trigger"],
+                        }))
+                      }
+                      style={{ padding: "4px 6px", borderRadius: 6, border: "1px solid var(--ow-border, #cbd5e1)", background: "transparent", color: "inherit", fontSize: 12 }}
+                    >
+                      <option value="submit">submit</option>
+                      <option value="approve">approve</option>
+                      <option value="reject">reject</option>
+                      <option value="vote_pass">vote_pass</option>
+                      <option value="vote_fail">vote_fail</option>
+                      <option value="manual">manual</option>
+                    </select>
+                    <span>&rarr;</span>
+                    <select
+                      aria-label={`Edge target ${tr.id}`}
+                      value={tr.toStageId}
+                      onChange={(e) =>
+                        patchTransition(tr.id, (prev) => ({ ...prev, toStageId: e.target.value }))
+                      }
+                      style={{ padding: "4px 6px", borderRadius: 6, border: "1px solid var(--ow-border, #cbd5e1)", background: "transparent", color: "inherit", fontSize: 12 }}
+                    >
+                      {sortedStages.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => removeTransition(tr.id)}
+                      style={{
+                        padding: "3px 8px",
+                        borderRadius: 6,
+                        border: "1px solid #b91c1c",
+                        background: "transparent",
+                        color: "#b91c1c",
+                        fontSize: 11,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+            </div>
+          </div>
+        ) : (
+          <div style={{ padding: 10, borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)", fontSize: 12 }}>
+            <strong>{inspectedStage.name}</strong> ({inspectedStage.kind}): {inspectedStage.description} ·
+            Editable by: <code>{inspectedStage.editableByRoles.join(", ") || "none"}</code> ·
+            Approvers: <code>{inspectedStage.approverRoles.join(", ") || "none"}</code>
+            {inspectedStage.joinPolicy ? ` · Join policy: ${inspectedStage.joinPolicy}` : ""}
+          </div>
+        )
       ) : null}
 
       {showDryRun ? (

@@ -133,6 +133,8 @@ export class LocalRuleGenUIProvider implements GenUIProvider {
                   stageNames: generated.stages.map((s) => s.name),
                   explanation,
                   workflowJson: JSON.stringify(generated),
+                  documentId: context.document.id,
+                  documentIdentifier: context.document.identifier,
                   canInstall:
                     context.role.uiProfile === "admin" ||
                     context.role.permissions.includes("workflow:design"),

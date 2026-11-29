@@ -2,7 +2,10 @@ import React, { useEffect, useMemo, useState } from "react";
 import type { ActionPayload } from "@a2ui/web_core";
 import { LocalRuleGenUIProvider, type GenUIProvider } from "../a2ui/genui-provider";
 import { buildRoleAdaptiveSurfaceMessages } from "../a2ui/surface-composer";
-import { generateWorkflowFromNaturalLanguage } from "../a2ui/workflow-generator";
+import {
+  generateWorkflowFromNaturalLanguage,
+  refineWorkflowFromNaturalLanguage,
+} from "../a2ui/workflow-generator";
 import { buildApprovalCardPayloads } from "../core/action-tokens";
 import { verifyRevisionChain, type ChainVerificationResult } from "../core/audit-ledger";
 import { computeDocumentDiff } from "../core/diff";
@@ -229,6 +232,10 @@ export function OpenWorkflowStudio({
   const [searchQuery, setSearchQuery] = useState("");
   const [searchStatusFilter, setSearchStatusFilter] = useState<"" | WorkflowDocument["status"]>("");
   const [nlWorkflowPrompt, setNlWorkflowPrompt] = useState("");
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState("");
+  const [draftWorkflow, setDraftWorkflow] = useState<WorkflowDefinition | null>(null);
+  const [draftExplanation, setDraftExplanation] = useState<string[]>([]);
+  const [refinePrompt, setRefinePrompt] = useState("");
 
   useEffect(() => {
     setActingUid(currentUserUid);
@@ -267,6 +274,11 @@ export function OpenWorkflowStudio({
       workspace.workflows[0]
     );
   }, [workspace.workflows, activeDoc]);
+
+  const inspectedWorkflow = useMemo<WorkflowDefinition | undefined>(() => {
+    if (draftWorkflow) return draftWorkflow;
+    return workspace.workflows.find((w) => w.id === selectedWorkflowId) ?? activeWorkflow;
+  }, [draftWorkflow, workspace.workflows, selectedWorkflowId, activeWorkflow]);
 
   const activeStage = useMemo<WorkflowStage | undefined>(() => {
     if (!activeDoc || !activeWorkflow) return undefined;
@@ -309,9 +321,9 @@ export function OpenWorkflowStudio({
   }, [activeDoc, workspace.revisionsByDocument]);
 
   useEffect(() => {
-    if (activeWorkflow && activeWorkflow.stages.length > 0) {
-      setNewTrFrom(activeWorkflow.stages[0].id);
-      setNewTrTo(activeWorkflow.stages[Math.min(1, activeWorkflow.stages.length - 1)].id);
+    if (inspectedWorkflow && inspectedWorkflow.stages.length > 0) {
+      setNewTrFrom(inspectedWorkflow.stages[0].id);
+      setNewTrTo(inspectedWorkflow.stages[Math.min(1, inspectedWorkflow.stages.length - 1)].id);
     }
   }, [activeWorkflow]);
 
@@ -389,7 +401,7 @@ export function OpenWorkflowStudio({
     actionName: string,
     payload: Record<string, unknown>,
     statusText: string
-  ) => {
+  ): Promise<boolean> => {
     setErrorMsg(null);
     setBusyMessage(statusText);
     try {
@@ -412,6 +424,7 @@ export function OpenWorkflowStudio({
               title: String(payload.title || "Untitled Document"),
               identifier: payload.identifier ? String(payload.identifier) : undefined,
               templateId: payload.templateId ? String(payload.templateId) : undefined,
+              workflowId: payload.workflowId ? String(payload.workflowId) : undefined,
             });
             setSelectedDocId(created.id);
             break;
@@ -600,6 +613,16 @@ export function OpenWorkflowStudio({
               workflow: payload.workflow as WorkflowDefinition,
             });
             break;
+          case "assign_document_workflow":
+            await engine.assignDocumentWorkflow({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              workflowId: String(payload.workflowId),
+              targetStageId: payload.targetStageId ? String(payload.targetStageId) : undefined,
+              reason: payload.reason ? String(payload.reason) : undefined,
+            });
+            break;
           case "save_template":
             await engine.saveDocumentTemplate({
               tenantId,
@@ -686,8 +709,10 @@ export function OpenWorkflowStudio({
       if (nextWorkspace && onWorkspaceChange) {
         onWorkspaceChange(nextWorkspace);
       }
+      return true;
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Action failed");
+      return false;
     } finally {
       setBusyMessage(null);
     }
@@ -749,9 +774,41 @@ export function OpenWorkflowStudio({
       );
       return;
     }
+    if (action.name === "preview_generated_workflow" && typeof ctx.workflowJson === "string") {
+      const wf = JSON.parse(ctx.workflowJson) as WorkflowDefinition;
+      setDraftWorkflow(wf);
+      setDraftExplanation([]);
+      setSelectedWorkflowId(wf.id);
+      setActiveTab("workflow");
+      return;
+    }
+    if (action.name === "install_and_assign_workflow" && typeof ctx.workflowJson === "string") {
+      const wf = JSON.parse(ctx.workflowJson) as WorkflowDefinition;
+      const saved = await runMutation("save_workflow", { workflow: wf }, `Installing workflow "${wf.name}"...`);
+      if (saved) {
+        setSelectedWorkflowId(wf.id);
+        setDraftWorkflow(null);
+        if (ctx.documentId) {
+          await runMutation(
+            "assign_document_workflow",
+            {
+              documentId: String(ctx.documentId),
+              workflowId: wf.id,
+              reason: `Assigned GenUI workflow "${wf.name}"`,
+            },
+            `Assigning "${wf.name}" to document...`
+          );
+        }
+      }
+      return;
+    }
     if (action.name === "install_generated_workflow" && typeof ctx.workflowJson === "string") {
       const wf = JSON.parse(ctx.workflowJson) as WorkflowDefinition;
-      await runMutation("save_workflow", { workflow: wf }, `Installing generated workflow "${wf.name}"...`);
+      const saved = await runMutation("save_workflow", { workflow: wf }, `Installing generated workflow "${wf.name}"...`);
+      if (saved) {
+        setSelectedWorkflowId(wf.id);
+        setDraftWorkflow(null);
+      }
       return;
     }
     await runMutation(action.name, ctx, `Running ${action.name}...`);
@@ -1619,44 +1676,99 @@ export function OpenWorkflowStudio({
             </section>
           ) : null}
 
-          {resolvedTab === "workflow" && activeWorkflow ? (
+          {resolvedTab === "workflow" && inspectedWorkflow ? (
             <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
                 <div>
                   <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
-                    Workflow Designer: {activeWorkflow.name}
+                    Workflow Designer: {inspectedWorkflow.name}
+                    {draftWorkflow ? " (Unsaved Visual Draft)" : ""}
                   </h2>
                   <p style={{ margin: "4px 0 0", fontSize: 13, opacity: 0.78 }}>
-                    {activeWorkflow.description}
+                    {inspectedWorkflow.description}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  style={btnStyle}
-                  onClick={() =>
-                    runMutation(
-                      "save_workflow",
-                      {
-                        workflow: {
-                          ...activeWorkflow,
-                          id: `wf-custom-${Date.now().toString(36)}`,
-                          name: `${activeWorkflow.name} (Template Copy)`,
-                          isTemplate: true,
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <select
+                    aria-label="Select workflow to inspect"
+                    value={draftWorkflow ? "__draft__" : inspectedWorkflow.id}
+                    onChange={(e) => {
+                      if (e.target.value === "__draft__") return;
+                      setDraftWorkflow(null);
+                      setDraftExplanation([]);
+                      setSelectedWorkflowId(e.target.value);
+                    }}
+                    style={inputStyle}
+                  >
+                    {draftWorkflow ? (
+                      <option value="__draft__">Draft: {draftWorkflow.name}</option>
+                    ) : null}
+                    {workspace.workflows.map((wf) => (
+                      <option key={wf.id} value={wf.id}>
+                        {wf.name}{activeDoc?.workflowId === wf.id ? " (Active Doc)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                  {!draftWorkflow && activeDoc && inspectedWorkflow.id !== activeDoc.workflowId ? (
+                    <button
+                      type="button"
+                      data-testid="assign-workflow-btn"
+                      style={primaryBtnStyle}
+                      onClick={() =>
+                        runMutation(
+                          "assign_document_workflow",
+                          {
+                            documentId: activeDoc.id,
+                            workflowId: inspectedWorkflow.id,
+                            reason: `Assigned workflow "${inspectedWorkflow.name}" from designer`,
+                          },
+                          `Assigning "${inspectedWorkflow.name}" to ${activeDoc.identifier}...`
+                        )
+                      }
+                    >
+                      Assign to {activeDoc.identifier}
+                    </button>
+                  ) : null}
+                  {!draftWorkflow ? (
+                    <button
+                      type="button"
+                      style={btnStyle}
+                      onClick={() =>
+                        runMutation(
+                          "create_document",
+                          {
+                            title: `New ${inspectedWorkflow.name} Document`,
+                            workflowId: inspectedWorkflow.id,
+                          },
+                          `Creating document on "${inspectedWorkflow.name}"...`
+                        )
+                      }
+                    >
+                      + New Doc on This Workflow
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    style={btnStyle}
+                    onClick={() =>
+                      runMutation(
+                        "save_workflow",
+                        {
+                          workflow: {
+                            ...inspectedWorkflow,
+                            id: `wf-custom-${Date.now().toString(36)}`,
+                            name: `${inspectedWorkflow.name} (Template Copy)`,
+                            isTemplate: true,
+                          },
                         },
-                      },
-                      "Saving workflow template..."
-                    )
-                  }
-                >
-                  Save as Workflow Template
-                </button>
+                        "Saving workflow template..."
+                      )
+                    }
+                  >
+                    Save as Workflow Template
+                  </button>
+                </div>
               </div>
-
-              <WorkflowGraphCanvas
-                workflow={activeWorkflow}
-                document={activeDoc}
-                diagnostic={activeDiagnostic}
-              />
 
               <div style={{ padding: 12, borderRadius: 10, border: "1px dashed #0284c7", display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                 <input
@@ -1669,27 +1781,177 @@ export function OpenWorkflowStudio({
                 />
                 <button
                   type="button"
+                  data-testid="synthesize-visual-draft-btn"
                   style={primaryBtnStyle}
                   onClick={() => {
                     if (!nlWorkflowPrompt.trim()) return;
-                    const { workflow } = generateWorkflowFromNaturalLanguage(
+                    const { workflow, explanation } = generateWorkflowFromNaturalLanguage(
                       nlWorkflowPrompt,
                       {
                         domain: workspace.tenant.domain,
                         createdBy: activeMember?.uid || currentUserUid,
                       }
                     );
-                    runMutation(
-                      "save_workflow",
-                      { workflow },
-                      `Saving GenUI workflow "${workflow.name}"...`
-                    );
+                    setDraftWorkflow(workflow);
+                    setDraftExplanation(explanation);
+                    setSelectedWorkflowId(workflow.id);
                     setNlWorkflowPrompt("");
                   }}
                 >
-                  Synthesize &amp; Install Workflow
+                  Synthesize Visual Draft
                 </button>
               </div>
+
+              {draftWorkflow ? (
+                <div
+                  data-testid="workflow-draft-banner"
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    border: "1px solid #0ea5e9",
+                    background: "rgba(14, 165, 233, 0.08)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <div style={{ fontSize: 13 }}>
+                      <strong>Unsaved Visual Workflow Draft:</strong> {draftWorkflow.name} ({draftWorkflow.stages.length} stages, {draftWorkflow.transitions.length} routes). Click any node on the canvas below to edit it live.
+                    </div>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        data-testid="save-workflow-draft-btn"
+                        style={btnStyle}
+                        onClick={async () => {
+                          const ok = await runMutation(
+                            "save_workflow",
+                            { workflow: draftWorkflow },
+                            `Saving workflow "${draftWorkflow.name}"...`
+                          );
+                          if (ok) {
+                            setSelectedWorkflowId(draftWorkflow.id);
+                            setDraftWorkflow(null);
+                            setDraftExplanation([]);
+                          }
+                        }}
+                      >
+                        Save Workflow
+                      </button>
+                      {activeDoc ? (
+                        <button
+                          type="button"
+                          data-testid="save-and-assign-workflow-btn"
+                          style={primaryBtnStyle}
+                          onClick={async () => {
+                            const ok = await runMutation(
+                              "save_workflow",
+                              { workflow: draftWorkflow },
+                              `Saving workflow "${draftWorkflow.name}"...`
+                            );
+                            if (ok) {
+                              const assigned = await runMutation(
+                                "assign_document_workflow",
+                                {
+                                  documentId: activeDoc.id,
+                                  workflowId: draftWorkflow.id,
+                                  reason: `Saved and assigned workflow "${draftWorkflow.name}"`,
+                                },
+                                `Assigning "${draftWorkflow.name}" to ${activeDoc.identifier}...`
+                              );
+                              if (assigned) {
+                                setSelectedWorkflowId(draftWorkflow.id);
+                                setDraftWorkflow(null);
+                                setDraftExplanation([]);
+                              }
+                            }
+                          }}
+                        >
+                          Save &amp; Assign to {activeDoc.identifier}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        data-testid="save-and-create-doc-btn"
+                        style={btnStyle}
+                        onClick={async () => {
+                          const ok = await runMutation(
+                            "save_workflow",
+                            { workflow: draftWorkflow },
+                            `Saving workflow "${draftWorkflow.name}"...`
+                          );
+                          if (ok) {
+                            await runMutation(
+                              "create_document",
+                              {
+                                title: `New ${draftWorkflow.name} Document`,
+                                workflowId: draftWorkflow.id,
+                              },
+                              `Creating document on "${draftWorkflow.name}"...`
+                            );
+                            setSelectedWorkflowId(draftWorkflow.id);
+                            setDraftWorkflow(null);
+                            setDraftExplanation([]);
+                          }
+                        }}
+                      >
+                        Save &amp; Start New Doc
+                      </button>
+                      <button
+                        type="button"
+                        style={btnStyle}
+                        onClick={() => {
+                          setDraftWorkflow(null);
+                          setDraftExplanation([]);
+                        }}
+                      >
+                        Discard Draft
+                      </button>
+                    </div>
+                  </div>
+                  {draftExplanation.length > 0 ? (
+                    <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, opacity: 0.85 }}>
+                      {draftExplanation.map((line, idx) => (
+                        <li key={idx}>{line}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <input
+                      type="text"
+                      aria-label="Refine draft workflow prompt"
+                      placeholder="Refine this visual draft (e.g. 'Add 48h layover', 'Split Finance and Legal in parallel', 'Require 2 approvals')..."
+                      value={refinePrompt}
+                      onChange={(e) => setRefinePrompt(e.target.value)}
+                      style={{ ...inputStyle, flex: "1 1 280px" }}
+                    />
+                    <button
+                      type="button"
+                      data-testid="refine-draft-btn"
+                      style={btnStyle}
+                      onClick={() => {
+                        if (!refinePrompt.trim()) return;
+                        const refined = refineWorkflowFromNaturalLanguage(draftWorkflow, refinePrompt);
+                        setDraftWorkflow(refined.workflow);
+                        setDraftExplanation(refined.explanation);
+                        setRefinePrompt("");
+                      }}
+                    >
+                      Apply Prompt Refinement
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              <WorkflowGraphCanvas
+                workflow={inspectedWorkflow}
+                document={activeDoc}
+                diagnostic={activeDiagnostic}
+                editable={canDesignWorkflow}
+                roles={workspace.roles}
+                onChangeWorkflow={(next) => setDraftWorkflow(next)}
+              />
 
               <PluginWidgetSlot
                 slot="workflow_inspector"
@@ -1699,15 +1961,15 @@ export function OpenWorkflowStudio({
                 member={activeMember}
                 role={activeRole}
                 document={activeDoc}
-                workflow={activeWorkflow}
+                workflow={inspectedWorkflow}
                 revisions={activeRevisions}
                 onA2uiAction={handleA2uiAction}
               />
 
               <div>
-                <h3 style={{ fontSize: 15, marginBottom: 8 }}>Stages ({activeWorkflow.stages.length})</h3>
+                <h3 style={{ fontSize: 15, marginBottom: 8 }}>Stages ({inspectedWorkflow.stages.length})</h3>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
-                  {[...activeWorkflow.stages]
+                  {[...inspectedWorkflow.stages]
                     .sort((a, b) => a.order - b.order)
                     .map((st) => (
                       <div key={st.id} style={{ padding: 12, borderRadius: 10, border: "1px solid var(--ow-border, #e2e8f0)" }}>
@@ -1754,7 +2016,7 @@ export function OpenWorkflowStudio({
                         id,
                         name: newStageName.trim(),
                         description: "Custom workflow stage",
-                        order: activeWorkflow.stages.length + 1,
+                        order: inspectedWorkflow.stages.length + 1,
                         kind: newStageKind,
                         editableByRoles: ["chief_clerk_admin"],
                         redlineByRoles: ["chief_clerk_admin", "legislative_counsel"],
@@ -1762,17 +2024,16 @@ export function OpenWorkflowStudio({
                         voterRoles: ["chief_clerk_admin", "committee_chair", "bill_sponsor", "floor_member"],
                         requiredApprovals: 1,
                       };
-                      await runMutation(
-                        "save_workflow",
-                        {
-                          workflow: {
-                            ...activeWorkflow,
-                            version: activeWorkflow.version + 1,
-                            stages: [...activeWorkflow.stages, nextStage],
-                          },
-                        },
-                        "Adding workflow stage..."
-                      );
+                      const updated: WorkflowDefinition = {
+                        ...inspectedWorkflow,
+                        version: inspectedWorkflow.version + 1,
+                        stages: [...inspectedWorkflow.stages, nextStage],
+                      };
+                      if (draftWorkflow) {
+                        setDraftWorkflow(updated);
+                      } else {
+                        await runMutation("save_workflow", { workflow: updated }, "Adding workflow stage...");
+                      }
                       setNewStageName("");
                     }}
                   >
@@ -1783,10 +2044,10 @@ export function OpenWorkflowStudio({
 
               <div>
                 <h3 style={{ fontSize: 15, marginBottom: 8 }}>
-                  Automated Routing Transitions ({activeWorkflow.transitions.length})
+                  Automated Routing Transitions ({inspectedWorkflow.transitions.length})
                 </h3>
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {activeWorkflow.transitions.map((tr) => (
+                  {inspectedWorkflow.transitions.map((tr) => (
                     <div key={tr.id} style={{ padding: 8, borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)", fontSize: 13 }}>
                       <strong>{tr.label}</strong>: <code>{tr.fromStageId}</code> &rarr; <code>{tr.toStageId}</code>{" "}
                       ({tr.trigger}
@@ -1803,14 +2064,14 @@ export function OpenWorkflowStudio({
                     style={inputStyle}
                   />
                   <select value={newTrFrom} onChange={(e) => setNewTrFrom(e.target.value)} style={inputStyle}>
-                    {activeWorkflow.stages.map((s) => (
+                    {inspectedWorkflow.stages.map((s) => (
                       <option key={s.id} value={s.id}>
                         From: {s.name}
                       </option>
                     ))}
                   </select>
                   <select value={newTrTo} onChange={(e) => setNewTrTo(e.target.value)} style={inputStyle}>
-                    {activeWorkflow.stages.map((s) => (
+                    {inspectedWorkflow.stages.map((s) => (
                       <option key={s.id} value={s.id}>
                         To: {s.name}
                       </option>
@@ -1841,17 +2102,16 @@ export function OpenWorkflowStudio({
                         allowedRoles: ["*"],
                         autoExecute: true,
                       };
-                      await runMutation(
-                        "save_workflow",
-                        {
-                          workflow: {
-                            ...activeWorkflow,
-                            version: activeWorkflow.version + 1,
-                            transitions: [...activeWorkflow.transitions, tr],
-                          },
-                        },
-                        "Adding routing rule..."
-                      );
+                      const updated: WorkflowDefinition = {
+                        ...inspectedWorkflow,
+                        version: inspectedWorkflow.version + 1,
+                        transitions: [...inspectedWorkflow.transitions, tr],
+                      };
+                      if (draftWorkflow) {
+                        setDraftWorkflow(updated);
+                      } else {
+                        await runMutation("save_workflow", { workflow: updated }, "Adding routing rule...");
+                      }
                       setNewTrLabel("");
                     }}
                   >

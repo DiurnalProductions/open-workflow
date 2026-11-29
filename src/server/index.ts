@@ -492,6 +492,16 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
               workflow: payload.workflow as WorkflowDefinition,
             });
             break;
+          case "assign_document_workflow":
+            await engine.assignDocumentWorkflow({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              workflowId: String(payload.workflowId),
+              targetStageId: payload.targetStageId ? String(payload.targetStageId) : undefined,
+              reason: payload.reason ? String(payload.reason) : undefined,
+            });
+            break;
           case "save_template":
             await engine.saveDocumentTemplate({
               tenantId,

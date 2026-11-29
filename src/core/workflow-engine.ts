@@ -2204,6 +2204,76 @@ export class WorkflowEngine {
     await this.backend.deleteWorkflow(input.tenantId, input.workflowId);
   }
 
+  async assignDocumentWorkflow(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    workflowId: string;
+    targetStageId?: string;
+    reason?: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "workflow:override") &&
+      !hasPermission(actor.member, actor.role, "workflow:design")
+    ) {
+      assertPermission(actor.member, actor.role, "workflow:design");
+    }
+
+    const { doc } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
+
+    const targetWorkflow = await this.backend.getWorkflow(input.tenantId, input.workflowId);
+    if (!targetWorkflow) {
+      throw new Error(`Workflow "${input.workflowId}" not found`);
+    }
+    const sortedStages = [...targetWorkflow.stages].sort((a, b) => a.order - b.order);
+    const targetStage = input.targetStageId
+      ? sortedStages.find((s) => s.id === input.targetStageId)
+      : sortedStages[0];
+    if (!targetStage) {
+      throw new Error(
+        input.targetStageId
+          ? `Stage "${input.targetStageId}" not found in workflow "${targetWorkflow.name}"`
+          : `Workflow "${targetWorkflow.name}" has no stages`
+      );
+    }
+
+    const timestamp = nowIso();
+    const branchState = this.resolveTransitionBranchState(
+      targetWorkflow,
+      undefined,
+      targetStage,
+      timestamp
+    );
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      workflowId: targetWorkflow.id,
+      currentStageId: targetStage.id,
+      status: this.deriveStatusFromStage(targetStage),
+      versionNumber: doc.versionNumber + 1,
+      stageEnteredAt: timestamp,
+      activeBranchStageIds: branchState.activeBranchStageIds,
+      completedBranchStageIds: branchState.completedBranchStageIds,
+      branchEnteredAt: branchState.branchEnteredAt,
+      updatedAt: timestamp,
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      targetStage,
+      actor,
+      "transition",
+      `Assigned workflow "${targetWorkflow.name}" (stage: ${targetStage.name})${input.reason ? `: ${input.reason}` : ""}`,
+      doc.sections,
+      true
+    );
+    return updated;
+  }
+
   async saveDocumentTemplate(input: {
     tenantId: string;
     actorUid: string;

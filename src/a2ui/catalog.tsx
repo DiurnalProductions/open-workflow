@@ -774,35 +774,96 @@ const WorkflowDraftPreviewCardComponent = createComponentImplementation(
           ))}
         </div>
         {props.canInstall ? (
-          <button
-            type="button"
-            onClick={() =>
-              surface?.dispatchAction(
-                {
-                  event: {
-                    name: "install_generated_workflow",
-                    context: {
-                      workflowJson: props.workflowJson,
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={() =>
+                surface?.dispatchAction(
+                  {
+                    event: {
+                      name: "preview_generated_workflow",
+                      context: {
+                        workflowJson: props.workflowJson,
+                        explanation: props.explanation,
+                      },
                     },
                   },
-                },
-                "workflow_draft_preview"
-              )
-            }
-            style={{
-              alignSelf: "flex-start",
-              padding: "7px 14px",
-              borderRadius: 8,
-              border: "none",
-              background: "#0369a1",
-              color: "#ffffff",
-              fontSize: 12,
-              fontWeight: 700,
-              cursor: "pointer",
-            }}
-          >
-            Install Generated Workflow ({props.stageCount} stages, {props.transitionCount} routes)
-          </button>
+                  "workflow_draft_preview"
+                )
+              }
+              style={{
+                padding: "7px 12px",
+                borderRadius: 8,
+                border: "1px solid #0369a1",
+                background: "transparent",
+                color: "#0369a1",
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Edit Visually in Designer
+            </button>
+            {props.documentId ? (
+              <button
+                type="button"
+                onClick={() =>
+                  surface?.dispatchAction(
+                    {
+                      event: {
+                        name: "install_and_assign_workflow",
+                        context: {
+                          workflowJson: props.workflowJson,
+                          documentId: props.documentId,
+                        },
+                      },
+                    },
+                    "workflow_draft_preview"
+                  )
+                }
+                style={{
+                  padding: "7px 14px",
+                  borderRadius: 8,
+                  border: "none",
+                  background: "#15803d",
+                  color: "#ffffff",
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                Install &amp; Assign to {props.documentIdentifier || "Active Doc"}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() =>
+                surface?.dispatchAction(
+                  {
+                    event: {
+                      name: "install_generated_workflow",
+                      context: {
+                        workflowJson: props.workflowJson,
+                      },
+                    },
+                  },
+                  "workflow_draft_preview"
+                )
+              }
+              style={{
+                padding: "7px 14px",
+                borderRadius: 8,
+                border: "none",
+                background: "#0369a1",
+                color: "#ffffff",
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Install Workflow ({props.stageCount} stages, {props.transitionCount} routes)
+            </button>
+          </div>
         ) : null}
       </div>
     );
