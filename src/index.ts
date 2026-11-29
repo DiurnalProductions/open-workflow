@@ -2,6 +2,7 @@ export * from "./core/types";
 export * from "./core/permissions";
 export * from "./core/diff";
 export * from "./core/workflow-engine";
+export * from "./core/workflow-diagnostics";
 export * from "./core/exporters";
 export * from "./core/importers";
 export type { WorkflowBackendAdapter, PublicMirrorAdapter } from "./adapters/types";

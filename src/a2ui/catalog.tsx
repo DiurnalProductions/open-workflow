@@ -15,6 +15,7 @@ import {
   RowApi,
   TextApi,
   VoteCastCardApi,
+  WorkflowDiagnosticsCardApi,
   WorkflowStatusCardApi,
   hasItemsFunction,
 } from "./schemas";
@@ -521,6 +522,189 @@ const ExportPanelCardComponent = createComponentImplementation(ExportPanelCardAp
   );
 });
 
+const WorkflowDiagnosticsCardComponent = createComponentImplementation(
+  WorkflowDiagnosticsCardApi,
+  ({ props }) => {
+    const surface = useA2uiSurface();
+    const blockers = props.blockers ?? [];
+    const branches = props.activeBranches ?? [];
+
+    return (
+      <div
+        data-testid="a2ui-workflow-diagnostics"
+        style={{
+          border: "1px solid var(--ow-border, #cbd5e1)",
+          borderRadius: 12,
+          padding: 14,
+          background: "var(--ow-card-bg, #f8fafc)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <strong style={{ fontSize: 14 }}>Why Is This Here? · Live Diagnostics</strong>
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 700,
+                padding: "2px 8px",
+                borderRadius: 999,
+                background:
+                  props.slaStatus === "overdue"
+                    ? "#fee2e2"
+                    : props.slaStatus === "layover_active"
+                      ? "#fef3c7"
+                      : "#e0f2fe",
+                color:
+                  props.slaStatus === "overdue"
+                    ? "#991b1b"
+                    : props.slaStatus === "layover_active"
+                      ? "#92400e"
+                      : "#0369a1",
+              }}
+            >
+              SLA: {props.slaStatus}
+            </span>
+            {props.canEvaluateSla ? (
+              <button
+                type="button"
+                onClick={() =>
+                  surface?.dispatchAction(
+                    {
+                      event: {
+                        name: "evaluate_sla",
+                        context: { documentId: props.documentId },
+                      },
+                    },
+                    "workflow_diagnostics_card"
+                  )
+                }
+                style={{
+                  padding: "4px 8px",
+                  borderRadius: 6,
+                  border: "1px solid var(--ow-border, #cbd5e1)",
+                  background: "transparent",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                Check SLA Clock
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        <div style={{ fontSize: 13 }}>{props.summary}</div>
+
+        {branches.length > 0 ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ fontSize: 12, fontWeight: 700 }}>Parallel Referral Branches</div>
+            {branches.map((br) => (
+              <div
+                key={br.id}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  border: "1px solid var(--ow-border, #e2e8f0)",
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ fontSize: 12 }}>
+                  <strong>{br.name}</strong> · {br.approvalsCount}/{br.requiredApprovals} approvals{" "}
+                  ({br.completed ? "Complete" : "Pending"})
+                </div>
+                {!br.completed && br.canAct ? (
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        surface?.dispatchAction(
+                          {
+                            event: {
+                              name: "record_decision",
+                              context: {
+                                documentId: props.documentId,
+                                decision: "approved",
+                                branchStageId: br.id,
+                                note: `Approved parallel branch ${br.name}`,
+                              },
+                            },
+                          },
+                          "workflow_diagnostics_card"
+                        )
+                      }
+                      style={{
+                        padding: "4px 9px",
+                        borderRadius: 6,
+                        border: "none",
+                        background: "#15803d",
+                        color: "#fff",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Approve Branch
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        surface?.dispatchAction(
+                          {
+                            event: {
+                              name: "record_decision",
+                              context: {
+                                documentId: props.documentId,
+                                decision: "rejected",
+                                branchStageId: br.id,
+                                note: `Disapproved parallel branch ${br.name}`,
+                              },
+                            },
+                          },
+                          "workflow_diagnostics_card"
+                        )
+                      }
+                      style={{
+                        padding: "4px 9px",
+                        borderRadius: 6,
+                        border: "none",
+                        background: "#b91c1c",
+                        color: "#fff",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Disapprove Branch
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {blockers.length > 0 ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {blockers.map((b, idx) => (
+              <div key={`${b.code}-${idx}`} style={{ fontSize: 12, opacity: 0.85 }}>
+                • <strong>{b.stageName}</strong>: {b.message}
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+);
+
 export const OPEN_WORKFLOW_COMPONENTS = [
   ColumnComponent,
   RowComponent,
@@ -535,6 +719,7 @@ export const OPEN_WORKFLOW_COMPONENTS = [
   ClerkOverrideCardComponent,
   GuidedChecklistCardComponent,
   ExportPanelCardComponent,
+  WorkflowDiagnosticsCardComponent,
 ];
 
 export const openWorkflowCatalog = new Catalog(

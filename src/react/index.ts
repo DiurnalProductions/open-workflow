@@ -13,6 +13,10 @@ export {
   type ReactPluginWidget,
 } from "./PluginWidgetSlot";
 export {
+  WorkflowGraphCanvas,
+  type WorkflowGraphCanvasProps,
+} from "./WorkflowGraphCanvas";
+export {
   OPEN_WORKFLOW_COMPONENTS,
   openWorkflowCatalog,
 } from "../a2ui/catalog";

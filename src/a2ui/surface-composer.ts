@@ -12,6 +12,7 @@ import type {
   WorkflowDefinition,
   WorkflowDocument,
 } from "../core/types";
+import { inspectDocumentBlockers } from "../core/workflow-diagnostics";
 import { OPEN_WORKFLOW_CATALOG_ID } from "./schemas";
 
 export interface SurfaceComposerInput {
@@ -20,6 +21,8 @@ export interface SurfaceComposerInput {
   workflow: WorkflowDefinition;
   member: TenantMember;
   role: RoleDefinition;
+  members?: TenantMember[];
+  roles?: RoleDefinition[];
 }
 
 export function buildRoleAdaptiveSurfaceMessages(
@@ -34,15 +37,31 @@ export function buildRoleAdaptiveSurfaceMessages(
 
   const pendingAmendments = doc.amendments.filter((a) => a.status === "pending");
   const openVote = doc.votes.find((v) => v.status === "open" && v.stageId === currentStage.id);
+  const activeBranches = doc.activeBranchStageIds ?? [];
+  const canApproveActiveBranch = activeBranches.some((bid) => {
+    const branchStage = workflow.stages.find((s) => s.id === bid);
+    return branchStage ? canApproveAtStage(member, role, branchStage) : false;
+  });
 
-  const canApprove = canApproveAtStage(member, role, currentStage) && hasPermission(member, role, "workflow:approve");
-  const canReject = canApproveAtStage(member, role, currentStage) && hasPermission(member, role, "workflow:reject");
+  const canApprove =
+    (canApproveAtStage(member, role, currentStage) || canApproveActiveBranch) &&
+    hasPermission(member, role, "workflow:approve");
+  const canReject =
+    (canApproveAtStage(member, role, currentStage) || canApproveActiveBranch) &&
+    hasPermission(member, role, "workflow:reject");
   const canSubmit = hasPermission(member, role, "workflow:transition") && currentStage.kind === "draft";
   const canProposeRedline = canRedlineAtStage(member, role, currentStage);
   const canResolveRedline = canEditAtStage(member, role, currentStage) || hasPermission(member, role, "workflow:override");
   const canVote = openVote ? canVoteAtStage(member, role, currentStage) : false;
   const canOverride = hasPermission(member, role, "workflow:override");
   const canPublish = hasPermission(member, role, "public:publish");
+
+  const diagnostics = inspectDocumentBlockers(
+    doc,
+    workflow,
+    input.members ?? [member],
+    input.roles ?? [role]
+  );
 
   let guidance = `Signed in as ${member.displayName} (${role.name}).`;
   if (role.uiProfile === "admin") {
@@ -96,6 +115,39 @@ export function buildRoleAdaptiveSurfaceMessages(
       ],
     },
   ];
+
+  if (
+    diagnostics.blockers.length > 0 ||
+    diagnostics.activeBranchStages.length > 0 ||
+    diagnostics.slaStatus !== "none"
+  ) {
+    rootChildren.push("diagnostics_card");
+    components.push({
+      id: "diagnostics_card",
+      component: "WorkflowDiagnosticsCard",
+      documentId: doc.id,
+      slaStatus: diagnostics.slaStatus,
+      summary: diagnostics.summary,
+      blockers: diagnostics.blockers.map((b) => ({
+        code: b.code,
+        severity: b.severity,
+        stageName: b.stageName,
+        message: b.message,
+        dueAt: b.dueAt,
+      })),
+      activeBranches: diagnostics.activeBranchStages.map((br) => {
+        const st = workflow.stages.find((s) => s.id === br.id);
+        return {
+          ...br,
+          canAct: Boolean(st && canApproveAtStage(member, role, st)),
+        };
+      }),
+      nextEligibleRoles: diagnostics.nextEligibleRoles,
+      canEvaluateSla:
+        hasPermission(member, role, "workflow:transition") ||
+        hasPermission(member, role, "workflow:override"),
+    });
+  }
 
   if (openVote) {
     rootChildren.push("vote_card");

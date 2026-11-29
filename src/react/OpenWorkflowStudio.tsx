@@ -31,6 +31,7 @@ import type {
   WorkflowTransition,
 } from "../core/types";
 import type { WorkflowEngine } from "../core/workflow-engine";
+import { inspectDocumentBlockers } from "../core/workflow-diagnostics";
 import { BUILTIN_PLUGINS } from "../plugins/builtin";
 import { PluginRegistry } from "../plugins/registry";
 import {
@@ -44,6 +45,7 @@ import {
   buildCatalogWithPlugins,
   type ReactCodePlugin,
 } from "./PluginWidgetSlot";
+import { WorkflowGraphCanvas } from "./WorkflowGraphCanvas";
 
 export type StudioActionHandler = (
   actionName: string,
@@ -327,6 +329,16 @@ export function OpenWorkflowStudio({
       .filter((f) => !["pdf", "docx", "md", "txt", "html", "json"].includes(f.format));
   }, [exporterRegistry]);
 
+  const activeDiagnostic = useMemo(() => {
+    if (!activeDoc || !activeWorkflow) return undefined;
+    return inspectDocumentBlockers(
+      activeDoc,
+      activeWorkflow,
+      workspace.members,
+      workspace.roles
+    );
+  }, [activeDoc, activeWorkflow, workspace.members, workspace.roles]);
+
   const adaptiveMessages = useMemo(() => {
     if (!activeDoc || !activeWorkflow || !activeMember || !activeRole) return [];
     return buildRoleAdaptiveSurfaceMessages({
@@ -334,8 +346,10 @@ export function OpenWorkflowStudio({
       workflow: activeWorkflow,
       member: activeMember,
       role: activeRole,
+      members: workspace.members,
+      roles: workspace.roles,
     });
-  }, [activeDoc, activeWorkflow, activeMember, activeRole]);
+  }, [activeDoc, activeWorkflow, activeMember, activeRole, workspace.members, workspace.roles]);
 
   const runMutation = async (
     actionName: string,
@@ -462,6 +476,24 @@ export function OpenWorkflowStudio({
               actorUid,
               decision: payload.decision as "approved" | "rejected" | "changes_requested",
               note: String(payload.note || "Stage decision"),
+              branchStageId: payload.branchStageId ? String(payload.branchStageId) : undefined,
+            });
+            break;
+          case "evaluate_sla":
+            await engine.evaluateSlaEscalations({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              nowIso: payload.nowIso ? String(payload.nowIso) : undefined,
+            });
+            break;
+          case "set_legal_hold":
+            await engine.setLegalHold({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              active: Boolean(payload.active),
+              reason: String(payload.reason || "Administrative legal hold"),
             });
             break;
           case "open_vote":
@@ -1417,6 +1449,12 @@ export function OpenWorkflowStudio({
                 </button>
               </div>
 
+              <WorkflowGraphCanvas
+                workflow={activeWorkflow}
+                document={activeDoc}
+                diagnostic={activeDiagnostic}
+              />
+
               <div>
                 <h3 style={{ fontSize: 15, marginBottom: 8 }}>Stages ({activeWorkflow.stages.length})</h3>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
@@ -1452,6 +1490,7 @@ export function OpenWorkflowStudio({
                     <option value="draft">Draft</option>
                     <option value="review">Review / Redline</option>
                     <option value="approval">Approval Gate</option>
+                    <option value="parallel_join">Parallel Join Gate</option>
                     <option value="vote">Vote</option>
                     <option value="publish">Publish</option>
                     <option value="terminal">Terminal</option>

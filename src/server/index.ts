@@ -396,6 +396,24 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
               actorUid,
               decision: payload.decision as "approved" | "rejected" | "changes_requested",
               note: String(payload.note || "Stage decision"),
+              branchStageId: payload.branchStageId ? String(payload.branchStageId) : undefined,
+            });
+            break;
+          case "evaluate_sla":
+            await engine.evaluateSlaEscalations({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              nowIso: payload.nowIso ? String(payload.nowIso) : undefined,
+            });
+            break;
+          case "set_legal_hold":
+            await engine.setLegalHold({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              active: Boolean(payload.active),
+              reason: String(payload.reason || "Administrative legal hold"),
             });
             break;
           case "open_vote":

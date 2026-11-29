@@ -176,6 +176,36 @@ export const ExportPanelCardApi = {
   }),
 };
 
+export const WorkflowDiagnosticsCardApi = {
+  name: "WorkflowDiagnosticsCard",
+  schema: z.object({
+    documentId: CommonSchemas.DynamicString,
+    slaStatus: z.string(),
+    summary: CommonSchemas.DynamicString,
+    blockers: z.array(
+      z.object({
+        code: z.string(),
+        severity: z.enum(["info", "warning", "blocking"]),
+        stageName: z.string(),
+        message: z.string(),
+        dueAt: z.string().optional(),
+      })
+    ),
+    activeBranches: z.array(
+      z.object({
+        id: z.string(),
+        name: z.string(),
+        completed: z.boolean(),
+        approvalsCount: z.number(),
+        requiredApprovals: z.number(),
+        canAct: z.boolean(),
+      })
+    ),
+    nextEligibleRoles: z.array(z.string()),
+    canEvaluateSla: CommonSchemas.DynamicBoolean,
+  }),
+};
+
 export const hasItemsFunction = createFunctionImplementation(
   {
     name: "has_items",
@@ -199,6 +229,7 @@ export const OPEN_WORKFLOW_COMPONENT_APIS = [
   ClerkOverrideCardApi,
   GuidedChecklistCardApi,
   ExportPanelCardApi,
+  WorkflowDiagnosticsCardApi,
 ];
 
 export const openWorkflowSchemaCatalog = new Catalog(

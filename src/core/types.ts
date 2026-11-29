@@ -75,17 +75,29 @@ export interface TransitionCondition {
   value?: unknown;
 }
 
+export interface StageSlaConfig {
+  durationHours: number;
+  businessDaysOnly?: boolean;
+  kind: "sla_deadline" | "mandatory_layover";
+  escalateToRoleId?: string;
+  escalateToStageId?: string;
+}
+
 export interface WorkflowStage {
   id: string;
   name: string;
   description: string;
   order: number;
-  kind: "draft" | "review" | "approval" | "vote" | "publish" | "terminal";
+  kind: "draft" | "review" | "approval" | "vote" | "publish" | "parallel_join" | "terminal";
   editableByRoles: string[];
   redlineByRoles: string[];
   approverRoles: string[];
   voterRoles: string[];
   requiredApprovals: number;
+  parallelBranchStageIds?: string[];
+  joinPolicy?: "all" | "any" | "quorum";
+  joinQuorumCount?: number;
+  slaConfig?: StageSlaConfig;
   voteConfig?: {
     quorumPercent: number;
     passThresholdPercent: number;
@@ -103,6 +115,7 @@ export interface WorkflowTransition {
   allowedRoles: string[];
   autoExecute: boolean;
   condition?: TransitionCondition;
+  fanOutStageIds?: string[];
 }
 
 export interface WorkflowDefinition {
@@ -276,6 +289,14 @@ export interface PublicRelease {
   githubMirrorUrl?: string;
 }
 
+export interface WorkflowLegalHold {
+  active: boolean;
+  reason: string;
+  setByUid: string;
+  setByName: string;
+  setAt: string;
+}
+
 export interface WorkflowDocument {
   id: string;
   tenantId: string;
@@ -288,6 +309,11 @@ export interface WorkflowDocument {
   currentStageId: string;
   status: "active" | "completed" | "rejected" | "archived";
   versionNumber: number;
+  activeBranchStageIds?: string[];
+  completedBranchStageIds?: string[];
+  stageEnteredAt?: string;
+  branchEnteredAt?: Record<string, string>;
+  legalHold?: WorkflowLegalHold;
   sections: DocumentSection[];
   metadata: Record<string, unknown>;
   amendments: ProposedAmendment[];

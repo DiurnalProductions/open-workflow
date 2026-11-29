@@ -2,6 +2,11 @@ import type { PublicMirrorAdapter, WorkflowBackendAdapter } from "../adapters/ty
 import { computeDocumentDiff } from "./diff";
 import { DocumentImporterRegistry, type DocumentImporter } from "./importers";
 import {
+  addBusinessHours,
+  inspectDocumentBlockers,
+  type DocumentDiagnosticReport,
+} from "./workflow-diagnostics";
+import {
   assertPermission,
   canApproveAtStage,
   canEditAtStage,
@@ -320,6 +325,76 @@ export class WorkflowEngine {
     return "active";
   }
 
+  private assertLayoverElapsed(
+    doc: WorkflowDocument,
+    stage: WorkflowStage,
+    actor: ActorResolution,
+    referenceNowIso: string
+  ): void {
+    if (!stage.slaConfig || stage.slaConfig.kind !== "mandatory_layover") return;
+    if (hasPermission(actor.member, actor.role, "workflow:override")) return;
+    const enteredAt = doc.stageEnteredAt || doc.updatedAt;
+    const dueIso = addBusinessHours(
+      enteredAt,
+      stage.slaConfig.durationHours,
+      Boolean(stage.slaConfig.businessDaysOnly)
+    );
+    if (Date.parse(referenceNowIso) < Date.parse(dueIso)) {
+      throw new Error(
+        `Mandatory layover in "${stage.name}" has not elapsed (eligible after ${dueIso})`
+      );
+    }
+  }
+
+  private resolveTransitionBranchState(
+    workflow: WorkflowDefinition,
+    transition: WorkflowTransition | undefined,
+    targetStage: WorkflowStage,
+    enteredAt: string
+  ): {
+    activeBranchStageIds: string[];
+    completedBranchStageIds: string[];
+    branchEnteredAt: Record<string, string>;
+  } {
+    const fanOut =
+      transition?.fanOutStageIds && transition.fanOutStageIds.length > 0
+        ? transition.fanOutStageIds
+        : targetStage.kind === "parallel_join" && targetStage.parallelBranchStageIds
+          ? targetStage.parallelBranchStageIds
+          : [];
+    if (fanOut.length === 0) {
+      return {
+        activeBranchStageIds: [],
+        completedBranchStageIds: [],
+        branchEnteredAt: {},
+      };
+    }
+    const validBranches = fanOut.filter((id) => workflow.stages.some((s) => s.id === id));
+    const branchEnteredAt: Record<string, string> = {};
+    for (const id of validBranches) {
+      branchEnteredAt[id] = enteredAt;
+    }
+    return {
+      activeBranchStageIds: validBranches,
+      completedBranchStageIds: [],
+      branchEnteredAt,
+    };
+  }
+
+  private isJoinSatisfied(
+    joinStage: WorkflowStage,
+    totalBranches: number,
+    completedCount: number
+  ): boolean {
+    const policy = joinStage.joinPolicy ?? "all";
+    if (policy === "any") return completedCount >= 1;
+    if (policy === "quorum") {
+      const needed = joinStage.joinQuorumCount ?? Math.ceil(totalBranches / 2);
+      return completedCount >= needed;
+    }
+    return completedCount >= totalBranches;
+  }
+
   async createDocument(input: {
     tenantId: string;
     actorUid: string;
@@ -387,6 +462,7 @@ export class WorkflowEngine {
       currentStageId: initialStage.id,
       status: this.deriveStatusFromStage(initialStage),
       versionNumber: 1,
+      stageEnteredAt: timestamp,
       sections,
       metadata: mergedMetadata,
       amendments: [],
@@ -638,6 +714,7 @@ export class WorkflowEngine {
       currentStageId: initialStage.id,
       status: this.deriveStatusFromStage(initialStage),
       versionNumber: 1,
+      stageEnteredAt: timestamp,
       sections: parsed.sections,
       metadata: {
         importedFromFilename: input.filename,
@@ -861,10 +938,14 @@ export class WorkflowEngine {
     actorUid: string;
     transitionId?: string;
     note?: string;
+    nowIso?: string;
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     assertPermission(actor.member, actor.role, "workflow:transition");
     const { doc, workflow, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    const timestamp = input.nowIso || nowIso();
+
+    this.assertLayoverElapsed(doc, stage, actor, timestamp);
 
     const transition = input.transitionId
       ? workflow.transitions.find(
@@ -895,12 +976,23 @@ export class WorkflowEngine {
       throw new Error(`Target stage "${transition.toStageId}" not found`);
     }
 
+    const branchState = this.resolveTransitionBranchState(
+      workflow,
+      transition,
+      targetStage,
+      timestamp
+    );
+
     const updated: WorkflowDocument = {
       ...doc,
       currentStageId: targetStage.id,
       status: this.deriveStatusFromStage(targetStage),
       versionNumber: doc.versionNumber + 1,
-      updatedAt: nowIso(),
+      stageEnteredAt: targetStage.id !== doc.currentStageId ? timestamp : doc.stageEnteredAt,
+      activeBranchStageIds: branchState.activeBranchStageIds,
+      completedBranchStageIds: branchState.completedBranchStageIds,
+      branchEnteredAt: branchState.branchEnteredAt,
+      updatedAt: timestamp,
     };
 
     await this.backend.saveDocument(input.tenantId, updated);
@@ -910,7 +1002,8 @@ export class WorkflowEngine {
       targetStage,
       actor,
       "submit",
-      input.note || `${transition.label}: moved from ${stage.name} to ${targetStage.name}`,
+      input.note ||
+        `${transition.label}: moved from ${stage.name} to ${targetStage.name}${branchState.activeBranchStageIds.length > 0 ? ` (parallel branches: ${branchState.activeBranchStageIds.join(", ")})` : ""}`,
       doc.sections,
       true
     );
@@ -923,9 +1016,12 @@ export class WorkflowEngine {
     actorUid: string;
     decision: "approved" | "rejected" | "changes_requested";
     note: string;
+    branchStageId?: string;
+    nowIso?: string;
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     const { doc, workflow, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    const timestamp = input.nowIso || nowIso();
 
     if (input.decision === "approved") {
       assertPermission(actor.member, actor.role, "workflow:approve");
@@ -933,8 +1029,155 @@ export class WorkflowEngine {
       assertPermission(actor.member, actor.role, "workflow:reject");
     }
 
+    const activeBranches = doc.activeBranchStageIds ?? [];
+    if (activeBranches.length > 0) {
+      const targetBranchId =
+        input.branchStageId ||
+        activeBranches.find((bid) => {
+          const st = workflow.stages.find((s) => s.id === bid);
+          return st ? canApproveAtStage(actor.member, actor.role, st) : false;
+        });
+      const branchStage = targetBranchId
+        ? workflow.stages.find((s) => s.id === targetBranchId)
+        : undefined;
+
+      if (!branchStage || !activeBranches.includes(branchStage.id)) {
+        throw new Error(`No active parallel branch matches role "${actor.role.name}"`);
+      }
+      if (!canApproveAtStage(actor.member, actor.role, branchStage)) {
+        throw new Error(`Role "${actor.role.name}" cannot decide parallel branch "${branchStage.name}"`);
+      }
+
+      const approval: ApprovalRecord = {
+        id: makeId("apr"),
+        stageId: branchStage.id,
+        actorUid: actor.member.uid,
+        actorName: actor.member.displayName,
+        actorRole: actor.role.name,
+        decision: input.decision,
+        note: input.note,
+        timestamp,
+      };
+      const nextApprovals = [...doc.approvals, approval];
+
+      if (input.decision === "rejected" || input.decision === "changes_requested") {
+        const rejectTransition =
+          workflow.transitions.find(
+            (t) =>
+              (t.fromStageId === branchStage.id || t.fromStageId === stage.id) &&
+              t.trigger === "reject" &&
+              evaluateCondition(doc, t.condition)
+          ) ?? undefined;
+        const target = rejectTransition
+          ? workflow.stages.find((s) => s.id === rejectTransition.toStageId) ?? stage
+          : stage;
+        const updated: WorkflowDocument = {
+          ...doc,
+          approvals: nextApprovals,
+          currentStageId: target.id,
+          status: this.deriveStatusFromStage(target),
+          versionNumber: doc.versionNumber + 1,
+          stageEnteredAt: timestamp,
+          activeBranchStageIds: [],
+          completedBranchStageIds: [],
+          branchEnteredAt: {},
+          updatedAt: timestamp,
+        };
+        await this.backend.saveDocument(input.tenantId, updated);
+        await this.recordRevision(
+          input.tenantId,
+          updated,
+          target,
+          actor,
+          "reject",
+          `${actor.member.displayName} disapproved parallel branch "${branchStage.name}" (${input.note}) -> returned to ${target.name}`,
+          doc.sections,
+          true
+        );
+        return updated;
+      }
+
+      const branchApprovalsCount = nextApprovals.filter(
+        (a) => a.stageId === branchStage.id && a.decision === "approved"
+      ).length;
+      let nextCompleted = [...(doc.completedBranchStageIds ?? [])];
+      let nextActive = [...activeBranches];
+      if (branchApprovalsCount >= Math.max(1, branchStage.requiredApprovals)) {
+        if (!nextCompleted.includes(branchStage.id)) {
+          nextCompleted.push(branchStage.id);
+        }
+        nextActive = nextActive.filter((id) => id !== branchStage.id);
+      }
+
+      const totalBranches = nextCompleted.length + nextActive.length;
+      const joinSatisfied = this.isJoinSatisfied(stage, totalBranches, nextCompleted.length);
+
+      let nextStage = stage;
+      let finalActiveBranches = nextActive;
+      let finalCompletedBranches = nextCompleted;
+      let finalBranchEntered = { ...(doc.branchEnteredAt ?? {}) };
+      let summary = `${actor.member.displayName} approved parallel branch "${branchStage.name}" (${nextCompleted.length}/${totalBranches} complete)`;
+
+      if (joinSatisfied) {
+        const joinTransition =
+          this.pickAutoTransition(doc, workflow, "approve", actor.role.id) ||
+          workflow.transitions.find(
+            (t) =>
+              t.fromStageId === stage.id &&
+              t.trigger === "approve" &&
+              t.autoExecute &&
+              evaluateCondition(doc, t.condition)
+          );
+        if (joinTransition) {
+          const target = workflow.stages.find((s) => s.id === joinTransition.toStageId);
+          if (target) {
+            nextStage = target;
+            const nextBranchState = this.resolveTransitionBranchState(
+              workflow,
+              joinTransition,
+              target,
+              timestamp
+            );
+            finalActiveBranches = nextBranchState.activeBranchStageIds;
+            finalCompletedBranches = nextBranchState.completedBranchStageIds;
+            finalBranchEntered = nextBranchState.branchEnteredAt;
+            summary = `${actor.member.displayName} approved "${branchStage.name}", satisfying "${stage.name}" join gate -> auto-routed to ${target.name}`;
+          }
+        }
+      }
+
+      const updated: WorkflowDocument = {
+        ...doc,
+        approvals: nextApprovals,
+        currentStageId: nextStage.id,
+        status: this.deriveStatusFromStage(nextStage),
+        versionNumber: doc.versionNumber + 1,
+        stageEnteredAt: nextStage.id !== doc.currentStageId ? timestamp : doc.stageEnteredAt,
+        activeBranchStageIds: finalActiveBranches,
+        completedBranchStageIds: finalCompletedBranches,
+        branchEnteredAt: finalBranchEntered,
+        updatedAt: timestamp,
+      };
+      await this.backend.saveDocument(input.tenantId, updated);
+      await this.recordRevision(
+        input.tenantId,
+        updated,
+        nextStage,
+        actor,
+        "approve",
+        summary,
+        doc.sections,
+        true
+      );
+      return updated;
+    }
+
     if (!canApproveAtStage(actor.member, actor.role, stage)) {
       throw new Error(`Role "${actor.role.name}" cannot decide stage "${stage.name}"`);
+    }
+
+    if (input.decision === "approved") {
+      this.assertLayoverElapsed(doc, stage, actor, timestamp);
     }
 
     const approval: ApprovalRecord = {
@@ -945,14 +1188,15 @@ export class WorkflowEngine {
       actorRole: actor.role.name,
       decision: input.decision,
       note: input.note,
-      timestamp: nowIso(),
+      timestamp,
     };
 
     const nextApprovals = [...doc.approvals, approval];
     let nextStage = stage;
-    let actionType: DocumentRevision["actionType"] =
+    const actionType: DocumentRevision["actionType"] =
       input.decision === "approved" ? "approve" : "reject";
     let summary = `${actor.member.displayName} (${actor.role.name}) ${input.decision} in ${stage.name}: ${input.note}`;
+    let chosenTransition: WorkflowTransition | undefined;
 
     if (input.decision === "rejected" || input.decision === "changes_requested") {
       const rejectTransition =
@@ -966,6 +1210,7 @@ export class WorkflowEngine {
       if (rejectTransition) {
         const target = workflow.stages.find((s) => s.id === rejectTransition.toStageId);
         if (target) {
+          chosenTransition = rejectTransition;
           nextStage = target;
           summary = `${actor.member.displayName} disapproved in ${stage.name} (${input.note}) -> auto-routed to ${target.name}`;
         }
@@ -987,6 +1232,7 @@ export class WorkflowEngine {
         if (approveTransition) {
           const target = workflow.stages.find((s) => s.id === approveTransition.toStageId);
           if (target) {
+            chosenTransition = approveTransition;
             nextStage = target;
             summary = `${actor.member.displayName} approved ${stage.name} -> auto-routed to ${target.name}`;
           }
@@ -994,13 +1240,26 @@ export class WorkflowEngine {
       }
     }
 
+    const stageChanged = nextStage.id !== doc.currentStageId;
+    const branchState = stageChanged
+      ? this.resolveTransitionBranchState(workflow, chosenTransition, nextStage, timestamp)
+      : {
+          activeBranchStageIds: doc.activeBranchStageIds ?? [],
+          completedBranchStageIds: doc.completedBranchStageIds ?? [],
+          branchEnteredAt: doc.branchEnteredAt ?? {},
+        };
+
     const updated: WorkflowDocument = {
       ...doc,
       approvals: nextApprovals,
       currentStageId: nextStage.id,
       status: this.deriveStatusFromStage(nextStage),
       versionNumber: doc.versionNumber + 1,
-      updatedAt: nowIso(),
+      stageEnteredAt: stageChanged ? timestamp : doc.stageEnteredAt,
+      activeBranchStageIds: branchState.activeBranchStageIds,
+      completedBranchStageIds: branchState.completedBranchStageIds,
+      branchEnteredAt: branchState.branchEnteredAt,
+      updatedAt: timestamp,
     };
 
     await this.backend.saveDocument(input.tenantId, updated);
@@ -1148,6 +1407,7 @@ export class WorkflowEngine {
     documentId: string;
     actorUid: string;
     voteSessionId: string;
+    nowIso?: string;
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     if (
@@ -1158,6 +1418,8 @@ export class WorkflowEngine {
     }
 
     const { doc, workflow, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    const timestamp = input.nowIso || nowIso();
+    this.assertLayoverElapsed(doc, stage, actor, timestamp);
     const session = doc.votes.find((v) => v.id === input.voteSessionId);
     if (!session) {
       throw new Error(`Vote session "${input.voteSessionId}" not found`);
@@ -1187,9 +1449,18 @@ export class WorkflowEngine {
     const closedStatus: VoteSession["status"] = passed ? "passed" : "failed";
     const updatedVotes = doc.votes.map((v) =>
       v.id === input.voteSessionId
-        ? { ...v, status: closedStatus, closedAt: nowIso() }
+        ? { ...v, status: closedStatus, closedAt: timestamp }
         : v
     );
+
+    const stageChanged = nextStage.id !== doc.currentStageId;
+    const branchState = stageChanged
+      ? this.resolveTransitionBranchState(workflow, autoTransition, nextStage, timestamp)
+      : {
+          activeBranchStageIds: doc.activeBranchStageIds ?? [],
+          completedBranchStageIds: doc.completedBranchStageIds ?? [],
+          branchEnteredAt: doc.branchEnteredAt ?? {},
+        };
 
     const updated: WorkflowDocument = {
       ...doc,
@@ -1197,7 +1468,11 @@ export class WorkflowEngine {
       currentStageId: nextStage.id,
       status: this.deriveStatusFromStage(nextStage),
       versionNumber: doc.versionNumber + 1,
-      updatedAt: nowIso(),
+      stageEnteredAt: stageChanged ? timestamp : doc.stageEnteredAt,
+      activeBranchStageIds: branchState.activeBranchStageIds,
+      completedBranchStageIds: branchState.completedBranchStageIds,
+      branchEnteredAt: branchState.branchEnteredAt,
+      updatedAt: timestamp,
     };
 
     await this.backend.saveDocument(input.tenantId, updated);
@@ -1233,12 +1508,24 @@ export class WorkflowEngine {
       throw new Error(`Target stage "${input.targetStageId}" not found`);
     }
 
+    const timestamp = nowIso();
+    const branchState = this.resolveTransitionBranchState(
+      workflow,
+      undefined,
+      targetStage,
+      timestamp
+    );
+
     const updated: WorkflowDocument = {
       ...doc,
       currentStageId: targetStage.id,
       status: this.deriveStatusFromStage(targetStage),
       versionNumber: doc.versionNumber + 1,
-      updatedAt: nowIso(),
+      stageEnteredAt: timestamp,
+      activeBranchStageIds: branchState.activeBranchStageIds,
+      completedBranchStageIds: branchState.completedBranchStageIds,
+      branchEnteredAt: branchState.branchEnteredAt,
+      updatedAt: timestamp,
     };
 
     await this.backend.saveDocument(input.tenantId, updated);
@@ -1249,6 +1536,117 @@ export class WorkflowEngine {
       actor,
       "clerk_override",
       `Clerk override from "${stage.name}" to "${targetStage.name}": ${input.reason}`,
+      doc.sections,
+      true
+    );
+    return updated;
+  }
+
+  async evaluateSlaEscalations(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    nowIso?: string;
+  }): Promise<{ escalated: boolean; document: WorkflowDocument; diagnostic: DocumentDiagnosticReport }> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "workflow:transition") &&
+      !hasPermission(actor.member, actor.role, "workflow:override")
+    ) {
+      assertPermission(actor.member, actor.role, "workflow:transition");
+    }
+    const timestamp = input.nowIso || nowIso();
+    const { doc, workflow, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    const [members, roles] = await Promise.all([
+      this.backend.listMembers(input.tenantId),
+      this.backend.listRoles(input.tenantId),
+    ]);
+
+    const diagnostic = inspectDocumentBlockers(doc, workflow, members, roles, timestamp);
+    const overdueStageIds = diagnostic.blockers
+      .filter((b) => b.code === "sla_overdue")
+      .map((b) => b.stageId);
+
+    for (const overdueId of overdueStageIds) {
+      const overdueStage = workflow.stages.find((s) => s.id === overdueId);
+      const escalateTargetId = overdueStage?.slaConfig?.escalateToStageId;
+      if (!overdueStage || !escalateTargetId) continue;
+      const targetStage = workflow.stages.find((s) => s.id === escalateTargetId);
+      if (!targetStage) continue;
+
+      const branchState = this.resolveTransitionBranchState(
+        workflow,
+        undefined,
+        targetStage,
+        timestamp
+      );
+
+      const updated: WorkflowDocument = {
+        ...doc,
+        currentStageId: targetStage.id,
+        status: this.deriveStatusFromStage(targetStage),
+        versionNumber: doc.versionNumber + 1,
+        stageEnteredAt: timestamp,
+        activeBranchStageIds: branchState.activeBranchStageIds,
+        completedBranchStageIds: branchState.completedBranchStageIds,
+        branchEnteredAt: branchState.branchEnteredAt,
+        updatedAt: timestamp,
+      };
+      await this.backend.saveDocument(input.tenantId, updated);
+      await this.recordRevision(
+        input.tenantId,
+        updated,
+        targetStage,
+        actor,
+        "sla_escalated",
+        `SLA deadline expired in "${overdueStage.name}" -> auto-escalated to "${targetStage.name}"`,
+        doc.sections,
+        true
+      );
+      const nextDiag = inspectDocumentBlockers(updated, workflow, members, roles, timestamp);
+      return { escalated: true, document: updated, diagnostic: nextDiag };
+    }
+
+    return { escalated: false, document: doc, diagnostic };
+  }
+
+  async setLegalHold(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    active: boolean;
+    reason: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "workflow:override") &&
+      !hasPermission(actor.member, actor.role, "tenant:manage")
+    ) {
+      assertPermission(actor.member, actor.role, "workflow:override");
+    }
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    const timestamp = nowIso();
+    const updated: WorkflowDocument = {
+      ...doc,
+      legalHold: {
+        active: input.active,
+        reason: input.reason,
+        setByUid: actor.member.uid,
+        setByName: actor.member.displayName,
+        setAt: timestamp,
+      },
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: timestamp,
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      "legal_hold_updated",
+      `${input.active ? "Activated" : "Released"} Legal Hold: ${input.reason}`,
       doc.sections,
       true
     );
