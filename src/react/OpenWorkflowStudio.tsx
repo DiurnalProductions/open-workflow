@@ -1,0 +1,1662 @@
+import React, { useEffect, useMemo, useState } from "react";
+import type { ActionPayload } from "@a2ui/web_core";
+import { LocalRuleGenUIProvider, type GenUIProvider } from "../a2ui/genui-provider";
+import { buildRoleAdaptiveSurfaceMessages } from "../a2ui/surface-composer";
+import { computeDocumentDiff } from "../core/diff";
+import { defaultExporterRegistry } from "../core/exporters";
+import {
+  ALL_PERMISSIONS,
+  canEditAtStage,
+  canRedlineAtStage,
+  hasPermission,
+  resolveEffectivePermissions,
+} from "../core/permissions";
+import type {
+  DocumentSection,
+  DocumentTemplate,
+  ExportFormat,
+  Permission,
+  RoleDefinition,
+  Tenant,
+  TenantDomain,
+  TenantMember,
+  TenantWorkspaceState,
+  WorkflowDefinition,
+  WorkflowDocument,
+  WorkflowStage,
+  WorkflowTransition,
+} from "../core/types";
+import type { WorkflowEngine } from "../core/workflow-engine";
+import {
+  SIMULATED_PERSONA_SCENARIOS,
+  runSimulatedPersonaScenario,
+  type SimulatedPersonaScenarioId,
+} from "../presets/congressional-demo";
+import { A2uiSurfaceView } from "./A2uiSurfaceView";
+
+export type StudioActionHandler = (
+  actionName: string,
+  payload: Record<string, unknown>
+) => Promise<TenantWorkspaceState>;
+
+export interface OpenWorkflowStudioProps {
+  workspace: TenantWorkspaceState;
+  currentUserUid: string;
+  availableTenants?: Tenant[];
+  engine?: WorkflowEngine;
+  onExecuteAction?: StudioActionHandler;
+  onWorkspaceChange?: (next: TenantWorkspaceState) => void;
+  onSelectTenant?: (tenantId: string) => void | Promise<void>;
+  onCreateTenant?: (input: { name: string; domain: TenantDomain }) => void | Promise<void>;
+  genUIProvider?: GenUIProvider;
+  publicPortalHref?: string;
+  enablePersonaSimulator?: boolean;
+}
+
+type StudioTab =
+  | "document"
+  | "history"
+  | "workflow"
+  | "templates"
+  | "permissions"
+  | "publish";
+
+function triggerDownload(filename: string, mimeType: string, bytes: Uint8Array) {
+  const blob = new Blob([new Uint8Array(bytes)], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
+const cardStyle: React.CSSProperties = {
+  border: "1px solid var(--ow-border, #cbd5e1)",
+  borderRadius: 12,
+  padding: 16,
+  background: "var(--ow-card-bg, transparent)",
+};
+
+const inputStyle: React.CSSProperties = {
+  padding: "8px 10px",
+  borderRadius: 8,
+  border: "1px solid var(--ow-border, #cbd5e1)",
+  fontSize: 13,
+  background: "transparent",
+  color: "inherit",
+};
+
+const btnStyle: React.CSSProperties = {
+  padding: "7px 12px",
+  borderRadius: 8,
+  border: "1px solid var(--ow-border, #cbd5e1)",
+  background: "transparent",
+  fontSize: 13,
+  fontWeight: 600,
+  cursor: "pointer",
+  color: "inherit",
+};
+
+const primaryBtnStyle: React.CSSProperties = {
+  padding: "8px 14px",
+  borderRadius: 8,
+  border: "none",
+  background: "#0369a1",
+  color: "#ffffff",
+  fontSize: 13,
+  fontWeight: 600,
+  cursor: "pointer",
+};
+
+export function OpenWorkflowStudio({
+  workspace,
+  currentUserUid,
+  availableTenants,
+  engine,
+  onExecuteAction,
+  onWorkspaceChange,
+  onSelectTenant,
+  onCreateTenant,
+  genUIProvider,
+  publicPortalHref,
+  enablePersonaSimulator = true,
+}: OpenWorkflowStudioProps) {
+  const [activeTab, setActiveTab] = useState<StudioTab>("document");
+  const [selectedDocId, setSelectedDocId] = useState<string>(
+    workspace.documents[0]?.id ?? ""
+  );
+  const [actingUid, setActingUid] = useState<string>(currentUserUid);
+  const [busyMessage, setBusyMessage] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [genUiPrompt, setGenUiPrompt] = useState("");
+  const [genUiResult, setGenUiResult] = useState<{
+    summary: string;
+    messages: ReturnType<typeof buildRoleAdaptiveSurfaceMessages>;
+  } | null>(null);
+
+  const [showNewDocModal, setShowNewDocModal] = useState(false);
+  const [newDocTitle, setNewDocTitle] = useState("");
+  const [newDocIdentifier, setNewDocIdentifier] = useState("");
+  const [newDocTemplateId, setNewDocTemplateId] = useState(
+    workspace.templates[0]?.id ?? ""
+  );
+
+  const [showNewTenantModal, setShowNewTenantModal] = useState(false);
+  const [newTenantName, setNewTenantName] = useState("");
+  const [newTenantDomain, setNewTenantDomain] = useState<TenantDomain>("government");
+
+  const [draftTitle, setDraftTitle] = useState("");
+  const [draftSections, setDraftSections] = useState<DocumentSection[]>([]);
+  const [draftMetadataText, setDraftMetadataText] = useState("{}");
+  const [commentBody, setCommentBody] = useState("");
+  const [commentVisibility, setCommentVisibility] = useState<"internal" | "public">("internal");
+
+  const [diffBaseVersion, setDiffBaseVersion] = useState<number>(1);
+  const [diffCompareVersion, setDiffCompareVersion] = useState<number>(2);
+
+  const [exportMode, setExportMode] = useState<"clean" | "redlined">("clean");
+  const [exportIncludeHistory, setExportIncludeHistory] = useState(true);
+
+  const [newMemberName, setNewMemberName] = useState("");
+  const [newMemberEmail, setNewMemberEmail] = useState("");
+  const [newMemberRoleId, setNewMemberRoleId] = useState(workspace.roles[0]?.id ?? "");
+
+  const [newStageName, setNewStageName] = useState("");
+  const [newStageKind, setNewStageKind] = useState<WorkflowStage["kind"]>("review");
+  const [newTrLabel, setNewTrLabel] = useState("");
+  const [newTrFrom, setNewTrFrom] = useState("");
+  const [newTrTo, setNewTrTo] = useState("");
+  const [newTrTrigger, setNewTrTrigger] = useState<WorkflowTransition["trigger"]>("approve");
+
+  const [newTplName, setNewTplName] = useState("");
+  const [newTplPrefix, setNewTplPrefix] = useState("DOC");
+  const [newTplSectionHeading, setNewTplSectionHeading] = useState("Section 1. Purpose");
+  const [newTplSectionBody, setNewTplSectionBody] = useState("");
+
+  useEffect(() => {
+    setActingUid(currentUserUid);
+  }, [currentUserUid]);
+
+  const activeMember = useMemo<TenantMember | undefined>(() => {
+    return (
+      workspace.members.find((m) => m.uid === actingUid) ??
+      workspace.members.find((m) => m.uid === currentUserUid) ??
+      workspace.members[0]
+    );
+  }, [workspace.members, actingUid, currentUserUid]);
+
+  const realMember = useMemo<TenantMember | undefined>(() => {
+    return workspace.members.find((m) => m.uid === currentUserUid) ?? activeMember;
+  }, [workspace.members, currentUserUid, activeMember]);
+
+  const activeRole = useMemo<RoleDefinition | undefined>(() => {
+    return workspace.roles.find((r) => r.id === activeMember?.roleId);
+  }, [workspace.roles, activeMember]);
+
+  const realRole = useMemo<RoleDefinition | undefined>(() => {
+    return workspace.roles.find((r) => r.id === realMember?.roleId);
+  }, [workspace.roles, realMember]);
+
+  const activeDoc = useMemo<WorkflowDocument | undefined>(() => {
+    return (
+      workspace.documents.find((d) => d.id === selectedDocId) ?? workspace.documents[0]
+    );
+  }, [workspace.documents, selectedDocId]);
+
+  const activeWorkflow = useMemo<WorkflowDefinition | undefined>(() => {
+    if (!activeDoc) return workspace.workflows[0];
+    return (
+      workspace.workflows.find((w) => w.id === activeDoc.workflowId) ??
+      workspace.workflows[0]
+    );
+  }, [workspace.workflows, activeDoc]);
+
+  const activeStage = useMemo<WorkflowStage | undefined>(() => {
+    if (!activeDoc || !activeWorkflow) return undefined;
+    return activeWorkflow.stages.find((s) => s.id === activeDoc.currentStageId);
+  }, [activeDoc, activeWorkflow]);
+
+  const activeRevisions = useMemo(() => {
+    if (!activeDoc) return [];
+    return workspace.revisionsByDocument[activeDoc.id] ?? [];
+  }, [workspace.revisionsByDocument, activeDoc]);
+
+  useEffect(() => {
+    if (activeDoc) {
+      setDraftTitle(activeDoc.title);
+      setDraftSections(activeDoc.sections.map((s) => ({ ...s })));
+      setDraftMetadataText(JSON.stringify(activeDoc.metadata, null, 2));
+      const revs = workspace.revisionsByDocument[activeDoc.id] ?? [];
+      if (revs.length >= 2) {
+        setDiffBaseVersion(revs[revs.length - 2].versionNumber);
+        setDiffCompareVersion(revs[revs.length - 1].versionNumber);
+      } else if (revs.length === 1) {
+        setDiffBaseVersion(revs[0].versionNumber);
+        setDiffCompareVersion(revs[0].versionNumber);
+      }
+    }
+  }, [activeDoc, workspace.revisionsByDocument]);
+
+  useEffect(() => {
+    if (activeWorkflow && activeWorkflow.stages.length > 0) {
+      setNewTrFrom(activeWorkflow.stages[0].id);
+      setNewTrTo(activeWorkflow.stages[Math.min(1, activeWorkflow.stages.length - 1)].id);
+    }
+  }, [activeWorkflow]);
+
+  const provider = useMemo(
+    () => genUIProvider ?? new LocalRuleGenUIProvider(),
+    [genUIProvider]
+  );
+
+  const adaptiveMessages = useMemo(() => {
+    if (!activeDoc || !activeWorkflow || !activeMember || !activeRole) return [];
+    return buildRoleAdaptiveSurfaceMessages({
+      document: activeDoc,
+      workflow: activeWorkflow,
+      member: activeMember,
+      role: activeRole,
+    });
+  }, [activeDoc, activeWorkflow, activeMember, activeRole]);
+
+  const runMutation = async (
+    actionName: string,
+    payload: Record<string, unknown>,
+    statusText: string
+  ) => {
+    setErrorMsg(null);
+    setBusyMessage(statusText);
+    try {
+      let nextWorkspace: TenantWorkspaceState | undefined;
+      const actorUid = activeMember?.uid || currentUserUid;
+      const tenantId = workspace.tenant.id;
+
+      if (onExecuteAction) {
+        nextWorkspace = await onExecuteAction(actionName, {
+          ...payload,
+          tenantId,
+          actorUid,
+        });
+      } else if (engine) {
+        switch (actionName) {
+          case "create_document": {
+            const created = await engine.createDocument({
+              tenantId,
+              actorUid,
+              title: String(payload.title || "Untitled Document"),
+              identifier: payload.identifier ? String(payload.identifier) : undefined,
+              templateId: payload.templateId ? String(payload.templateId) : undefined,
+            });
+            setSelectedDocId(created.id);
+            break;
+          }
+          case "update_document":
+            await engine.updateDocument({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              title: payload.title ? String(payload.title) : undefined,
+              sections: payload.sections as DocumentSection[] | undefined,
+              metadata: payload.metadata as Record<string, unknown> | undefined,
+              summary: payload.summary ? String(payload.summary) : undefined,
+            });
+            break;
+          case "propose_amendment":
+            await engine.proposeAmendment({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              sectionId: String(payload.sectionId),
+              proposedBody: String(payload.proposedBody),
+              rationale: String(payload.rationale || "Counsel amendment"),
+            });
+            break;
+          case "resolve_amendment":
+            await engine.resolveAmendment({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              amendmentId: String(payload.amendmentId),
+              decision: payload.decision as "accepted" | "rejected",
+            });
+            break;
+          case "add_comment":
+            await engine.addComment({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              body: String(payload.body),
+              visibility: (payload.visibility as "internal" | "public") || "internal",
+            });
+            break;
+          case "submit_document":
+            await engine.submitDocument({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              note: payload.note ? String(payload.note) : undefined,
+            });
+            break;
+          case "record_decision":
+            await engine.recordDecision({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              decision: payload.decision as "approved" | "rejected" | "changes_requested",
+              note: String(payload.note || "Stage decision"),
+            });
+            break;
+          case "open_vote":
+            await engine.openVoteSession({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              question: String(payload.question),
+            });
+            break;
+          case "cast_vote":
+            await engine.castVote({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              voteSessionId: String(payload.voteSessionId),
+              choice: payload.choice as "yea" | "nay" | "abstain",
+            });
+            break;
+          case "close_vote":
+            await engine.closeVoteSession({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              voteSessionId: String(payload.voteSessionId),
+            });
+            break;
+          case "clerk_override":
+            await engine.clerkOverrideStage({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              targetStageId: String(payload.targetStageId),
+              reason: String(payload.reason || "Clerk override"),
+            });
+            break;
+          case "restore_revision":
+            await engine.restoreRevision({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              versionNumber: Number(payload.versionNumber),
+            });
+            break;
+          case "publish_clean":
+            await engine.publishCleanDocument({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              mirrorToGitHub: Boolean(payload.mirrorToGitHub),
+            });
+            break;
+          case "unpublish_clean":
+            await engine.unpublishDocument({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+            });
+            break;
+          case "save_workflow":
+            await engine.saveWorkflow({
+              tenantId,
+              actorUid,
+              workflow: payload.workflow as WorkflowDefinition,
+            });
+            break;
+          case "save_template":
+            await engine.saveDocumentTemplate({
+              tenantId,
+              actorUid,
+              template: payload.template as DocumentTemplate,
+            });
+            break;
+          case "save_role":
+            await engine.saveRole({
+              tenantId,
+              actorUid,
+              role: payload.role as RoleDefinition,
+            });
+            break;
+          case "upsert_member":
+            await engine.upsertMember({
+              tenantId,
+              actorUid,
+              member: payload.member as TenantMember,
+            });
+            break;
+          case "update_member_permissions":
+            await engine.updateMemberPermissions({
+              tenantId,
+              actorUid,
+              targetUid: String(payload.targetUid),
+              roleId: payload.roleId ? String(payload.roleId) : undefined,
+              grant: payload.grant as Permission[] | undefined,
+              revoke: payload.revoke as Permission[] | undefined,
+            });
+            break;
+          case "update_tenant_settings":
+            await engine.updateTenantSettings({
+              tenantId,
+              actorUid,
+              patch: payload.patch as Partial<Tenant>,
+            });
+            break;
+          case "simulate_persona":
+            await runSimulatedPersonaScenario(
+              engine,
+              tenantId,
+              String(payload.documentId),
+              payload.scenarioId as SimulatedPersonaScenarioId
+            );
+            break;
+          default:
+            throw new Error(`Unsupported studio action: ${actionName}`);
+        }
+        nextWorkspace = await engine.getTenantWorkspace(tenantId);
+      }
+
+      if (nextWorkspace && onWorkspaceChange) {
+        onWorkspaceChange(nextWorkspace);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Action failed");
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleExport = async (
+    format: ExportFormat,
+    modeOverride?: "clean" | "redlined"
+  ) => {
+    if (!activeDoc) return;
+    setErrorMsg(null);
+    setBusyMessage(`Exporting ${format.toUpperCase()}...`);
+    try {
+      const result = await defaultExporterRegistry.exportDocument(
+        format,
+        activeDoc,
+        activeRevisions,
+        {
+          mode: modeOverride ?? exportMode,
+          includeHistory: exportIncludeHistory,
+          includeVotes: true,
+          includeMetadata: true,
+        }
+      );
+      triggerDownload(result.filename, result.mimeType, result.bytes);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Export failed");
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleA2uiAction = async (action: ActionPayload) => {
+    const ctx = (action.context ?? {}) as Record<string, unknown>;
+    if (action.name === "export_document") {
+      await handleExport(
+        (ctx.format as ExportFormat) || "pdf",
+        (ctx.mode as "clean" | "redlined") || "clean"
+      );
+      return;
+    }
+    await runMutation(action.name, ctx, `Running ${action.name}...`);
+  };
+
+  const handleAskGenUI = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!genUiPrompt.trim() || !activeDoc || !activeWorkflow || !activeMember || !activeRole) {
+      return;
+    }
+    setBusyMessage("Synthesizing A2UI controls...");
+    setErrorMsg(null);
+    try {
+      const res = await provider.generateSurface(genUiPrompt, {
+        document: activeDoc,
+        workflow: activeWorkflow,
+        member: activeMember,
+        role: activeRole,
+      });
+      setGenUiResult({ summary: res.summary, messages: res.messages });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "GenUI synthesis failed");
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const canDesignWorkflow = hasPermission(activeMember, activeRole, "workflow:design");
+  const canManageTemplates = hasPermission(activeMember, activeRole, "template:manage");
+  const canManageUsers = hasPermission(activeMember, activeRole, "users:manage");
+  const canPublishPublic = hasPermission(activeMember, activeRole, "public:publish");
+  const canCreateDoc = hasPermission(activeMember, activeRole, "document:create");
+  const canEditDoc = canEditAtStage(activeMember, activeRole, activeStage);
+  const canRedlineDoc = canRedlineAtStage(activeMember, activeRole, activeStage);
+
+  const visibleTabs: Array<{ id: StudioTab; label: string }> = [
+    { id: "document", label: "Document & GenUI" },
+    { id: "history", label: "History & Diffs" },
+    ...(canDesignWorkflow ? [{ id: "workflow" as const, label: "Workflow Designer" }] : []),
+    ...(canManageTemplates || canCreateDoc ? [{ id: "templates" as const, label: "Templates" }] : []),
+    ...(canManageUsers ? [{ id: "permissions" as const, label: "Permissions & Users" }] : []),
+    ...(canPublishPublic ? [{ id: "publish" as const, label: "Public Publishing" }] : []),
+  ];
+
+  const resolvedTab: StudioTab = visibleTabs.some((t) => t.id === activeTab)
+    ? activeTab
+    : "document";
+
+  const baseRevision = activeRevisions.find((r) => r.versionNumber === diffBaseVersion);
+  const compareRevision = activeRevisions.find((r) => r.versionNumber === diffCompareVersion);
+  const computedDiffs = useMemo(() => {
+    if (!baseRevision || !compareRevision) return [];
+    return computeDocumentDiff(baseRevision.snapshot.sections, compareRevision.snapshot.sections);
+  }, [baseRevision, compareRevision]);
+
+  const canUsePersonaSim =
+    enablePersonaSimulator &&
+    (hasPermission(realMember, realRole, "users:manage") ||
+      hasPermission(realMember, realRole, "workflow:override"));
+
+  return (
+    <div className="ow-studio" style={{ maxWidth: 1280, margin: "0 auto", padding: "20px 16px", display: "flex", flexDirection: "column", gap: 16 }}>
+      <header style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, fontWeight: 700, textTransform: "uppercase", color: "#0284c7" }}>
+              Workspace Tenant
+            </span>
+            {availableTenants && availableTenants.length > 0 && onSelectTenant ? (
+              <select
+                aria-label="Select tenant workspace"
+                value={workspace.tenant.id}
+                onChange={(e) => onSelectTenant(e.target.value)}
+                style={inputStyle}
+              >
+                {availableTenants.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({t.domain})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <strong>{workspace.tenant.name}</strong>
+            )}
+            {onCreateTenant ? (
+              <button type="button" style={btnStyle} onClick={() => setShowNewTenantModal((v) => !v)}>
+                + New Tenant
+              </button>
+            ) : null}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, opacity: 0.8 }}>
+              Acting as: <strong>{activeMember?.displayName}</strong> ({activeRole?.name})
+            </span>
+            {publicPortalHref ? (
+              <a
+                href={publicPortalHref}
+                style={{ ...primaryBtnStyle, textDecoration: "none", display: "inline-block" }}
+              >
+                View Public Portal
+              </a>
+            ) : null}
+          </div>
+        </div>
+
+        {showNewTenantModal && onCreateTenant ? (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", paddingTop: 8, borderTop: "1px solid var(--ow-border, #e2e8f0)" }}>
+            <input
+              type="text"
+              placeholder="Tenant organization or household name"
+              value={newTenantName}
+              onChange={(e) => setNewTenantName(e.target.value)}
+              style={{ ...inputStyle, flex: "1 1 220px" }}
+            />
+            <select
+              aria-label="Tenant domain"
+              value={newTenantDomain}
+              onChange={(e) => setNewTenantDomain(e.target.value as TenantDomain)}
+              style={inputStyle}
+            >
+              <option value="government">Government / Legislative</option>
+              <option value="corporate">Corporate / Legal</option>
+              <option value="household">Household / Personal</option>
+              <option value="custom">Custom</option>
+            </select>
+            <button
+              type="button"
+              style={primaryBtnStyle}
+              onClick={async () => {
+                if (!newTenantName.trim()) return;
+                await onCreateTenant({ name: newTenantName.trim(), domain: newTenantDomain });
+                setNewTenantName("");
+                setShowNewTenantModal(false);
+              }}
+            >
+              Create Isolated Tenant
+            </button>
+          </div>
+        ) : null}
+
+        {canUsePersonaSim ? (
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", paddingTop: 10, borderTop: "1px solid var(--ow-border, #e2e8f0)" }}>
+            <label style={{ fontSize: 12, fontWeight: 700 }}>
+              Preview UI as Role / User:
+              <select
+                aria-label="Preview UI as user"
+                value={actingUid}
+                onChange={(e) => setActingUid(e.target.value)}
+                style={{ ...inputStyle, marginLeft: 8 }}
+              >
+                {workspace.members.map((m) => {
+                  const r = workspace.roles.find((role) => role.id === m.roleId);
+                  return (
+                    <option key={m.uid} value={m.uid}>
+                      {m.displayName} — {r?.name ?? m.roleId}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+
+            {activeDoc ? (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <span style={{ fontSize: 12, fontWeight: 700, opacity: 0.75 }}>Simulate Fake User Action:</span>
+                {SIMULATED_PERSONA_SCENARIOS.map((sc) => (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    title={sc.description}
+                    style={{ ...btnStyle, fontSize: 11, padding: "5px 8px" }}
+                    onClick={() =>
+                      runMutation(
+                        "simulate_persona",
+                        { documentId: activeDoc.id, scenarioId: sc.id },
+                        `Running ${sc.label}...`
+                      )
+                    }
+                  >
+                    {sc.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </header>
+
+      {busyMessage ? (
+        <div style={{ padding: "8px 12px", borderRadius: 8, background: "rgba(2, 132, 199, 0.12)", fontSize: 13 }}>
+          {busyMessage}
+        </div>
+      ) : null}
+
+      {errorMsg ? (
+        <div role="alert" style={{ padding: "8px 12px", borderRadius: 8, background: "rgba(185, 28, 28, 0.12)", color: "#b91c1c", fontSize: 13, fontWeight: 600 }}>
+          {errorMsg}
+        </div>
+      ) : null}
+
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(240px, 290px) 1fr", gap: 16, alignItems: "start" }}>
+        <aside style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <strong style={{ fontSize: 14 }}>Documents ({workspace.documents.length})</strong>
+            {canCreateDoc ? (
+              <button
+                type="button"
+                style={{ ...primaryBtnStyle, padding: "5px 10px", fontSize: 12 }}
+                onClick={() => setShowNewDocModal((v) => !v)}
+              >
+                + New
+              </button>
+            ) : null}
+          </div>
+
+          {showNewDocModal && canCreateDoc ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 10, borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)" }}>
+              <input
+                type="text"
+                placeholder="Document / Bill Title"
+                value={newDocTitle}
+                onChange={(e) => setNewDocTitle(e.target.value)}
+                style={inputStyle}
+              />
+              <input
+                type="text"
+                placeholder="Identifier (e.g. H.R. 4200)"
+                value={newDocIdentifier}
+                onChange={(e) => setNewDocIdentifier(e.target.value)}
+                style={inputStyle}
+              />
+              <select
+                aria-label="Document template"
+                value={newDocTemplateId}
+                onChange={(e) => setNewDocTemplateId(e.target.value)}
+                style={inputStyle}
+              >
+                {workspace.templates.map((tpl) => (
+                  <option key={tpl.id} value={tpl.id}>
+                    {tpl.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                style={primaryBtnStyle}
+                onClick={async () => {
+                  if (!newDocTitle.trim()) return;
+                  await runMutation(
+                    "create_document",
+                    {
+                      title: newDocTitle.trim(),
+                      identifier: newDocIdentifier.trim() || undefined,
+                      templateId: newDocTemplateId || undefined,
+                    },
+                    "Creating document..."
+                  );
+                  setNewDocTitle("");
+                  setNewDocIdentifier("");
+                  setShowNewDocModal(false);
+                }}
+              >
+                Create from Template
+              </button>
+            </div>
+          ) : null}
+
+          {workspace.documents.map((doc) => {
+            const wf = workspace.workflows.find((w) => w.id === doc.workflowId);
+            const st = wf?.stages.find((s) => s.id === doc.currentStageId);
+            const isSelected = activeDoc?.id === doc.id;
+            return (
+              <button
+                key={doc.id}
+                type="button"
+                onClick={() => setSelectedDocId(doc.id)}
+                style={{
+                  textAlign: "left",
+                  padding: 10,
+                  borderRadius: 10,
+                  border: isSelected ? "2px solid #0284c7" : "1px solid var(--ow-border, #e2e8f0)",
+                  background: isSelected ? "rgba(2, 132, 199, 0.08)" : "transparent",
+                  cursor: "pointer",
+                  color: "inherit",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, fontWeight: 700, opacity: 0.75 }}>
+                  <span>{doc.identifier}</span>
+                  <span>v{doc.versionNumber}</span>
+                </div>
+                <div style={{ fontWeight: 700, fontSize: 13, marginTop: 3 }}>{doc.title}</div>
+                <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 11, padding: "2px 7px", borderRadius: 999, background: "#e0f2fe", color: "#0369a1", fontWeight: 600 }}>
+                    {st?.name ?? doc.currentStageId}
+                  </span>
+                  {doc.publicRelease.published ? (
+                    <span style={{ fontSize: 11, padding: "2px 7px", borderRadius: 999, background: "#dcfce7", color: "#166534", fontWeight: 600 }}>
+                      Public
+                    </span>
+                  ) : null}
+                </div>
+              </button>
+            );
+          })}
+        </aside>
+
+        <main style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <nav aria-label="Workspace sections" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {visibleTabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                style={resolvedTab === tab.id ? primaryBtnStyle : btnStyle}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </nav>
+
+          {resolvedTab === "document" && activeDoc ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <section style={cardStyle}>
+                <div style={{ fontSize: 12, fontWeight: 700, textTransform: "uppercase", color: "#0284c7", marginBottom: 8 }}>
+                  A2UI Adaptive Control Surface ({activeRole?.uiProfile ?? "basic"} profile)
+                </div>
+                <A2uiSurfaceView messages={adaptiveMessages} onAction={handleA2uiAction} />
+
+                <form onSubmit={handleAskGenUI} style={{ display: "flex", gap: 8, marginTop: 14, paddingTop: 14, borderTop: "1px solid var(--ow-border, #e2e8f0)" }}>
+                  <input
+                    type="text"
+                    value={genUiPrompt}
+                    onChange={(e) => setGenUiPrompt(e.target.value)}
+                    placeholder="Ask GenUI (e.g. 'draft an amendment', 'what should I do next', 'export options')..."
+                    aria-label="Ask GenUI"
+                    style={{ ...inputStyle, flex: 1 }}
+                  />
+                  <button type="submit" style={primaryBtnStyle}>
+                    Generate UI
+                  </button>
+                </form>
+
+                {genUiResult ? (
+                  <div style={{ marginTop: 12, padding: 12, borderRadius: 10, border: "1px dashed #0284c7" }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8 }}>{genUiResult.summary}</div>
+                    <A2uiSurfaceView messages={genUiResult.messages} onAction={handleA2uiAction} />
+                  </div>
+                ) : null}
+              </section>
+
+              <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                  <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>Document Content</h2>
+                  {hasPermission(activeMember, activeRole, "document:export") ? (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                      <select
+                        aria-label="Export mode"
+                        value={exportMode}
+                        onChange={(e) => setExportMode(e.target.value as "clean" | "redlined")}
+                        style={inputStyle}
+                      >
+                        <option value="clean">Clean Copy</option>
+                        <option value="redlined">Redlined Markup</option>
+                      </select>
+                      <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
+                        <input
+                          type="checkbox"
+                          checked={exportIncludeHistory}
+                          onChange={(e) => setExportIncludeHistory(e.target.checked)}
+                        />
+                        History
+                      </label>
+                      {(["pdf", "docx", "md", "txt", "html", "json"] as const).map((fmt) => (
+                        <button key={fmt} type="button" style={btnStyle} onClick={() => handleExport(fmt)}>
+                          {fmt.toUpperCase()}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+
+                {canEditDoc ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <input
+                      type="text"
+                      aria-label="Document title"
+                      value={draftTitle}
+                      onChange={(e) => setDraftTitle(e.target.value)}
+                      style={{ ...inputStyle, fontWeight: 700, fontSize: 15 }}
+                    />
+                    {draftSections.map((sec, idx) => (
+                      <div key={sec.id} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)", display: "flex", flexDirection: "column", gap: 6 }}>
+                        <input
+                          type="text"
+                          value={sec.heading}
+                          onChange={(e) => {
+                            const next = [...draftSections];
+                            next[idx] = { ...sec, heading: e.target.value };
+                            setDraftSections(next);
+                          }}
+                          style={{ ...inputStyle, fontWeight: 700 }}
+                        />
+                        <textarea
+                          rows={3}
+                          value={sec.body}
+                          onChange={(e) => {
+                            const next = [...draftSections];
+                            next[idx] = { ...sec, body: e.target.value };
+                            setDraftSections(next);
+                          }}
+                          style={inputStyle}
+                        />
+                      </div>
+                    ))}
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        style={btnStyle}
+                        onClick={() =>
+                          setDraftSections((prev) => [
+                            ...prev,
+                            {
+                              id: `sec-${Date.now().toString(36)}`,
+                              heading: `Section ${prev.length + 1}. Additional Provision`,
+                              body: "",
+                              order: prev.length + 1,
+                            },
+                          ])
+                        }
+                      >
+                        + Add Section
+                      </button>
+                      <button
+                        type="button"
+                        style={primaryBtnStyle}
+                        onClick={() => {
+                          let parsedMeta: Record<string, unknown> = activeDoc.metadata;
+                          try {
+                            parsedMeta = JSON.parse(draftMetadataText) as Record<string, unknown>;
+                          } catch {
+                            parsedMeta = activeDoc.metadata;
+                          }
+                          runMutation(
+                            "update_document",
+                            {
+                              documentId: activeDoc.id,
+                              title: draftTitle,
+                              sections: draftSections,
+                              metadata: parsedMeta,
+                            },
+                            "Saving document revision..."
+                          );
+                        }}
+                      >
+                        Save New Revision (v{activeDoc.versionNumber + 1})
+                      </button>
+                    </div>
+                    <details>
+                      <summary style={{ fontSize: 12, cursor: "pointer", opacity: 0.8 }}>Edit Structured Metadata JSON</summary>
+                      <textarea
+                        rows={4}
+                        value={draftMetadataText}
+                        onChange={(e) => setDraftMetadataText(e.target.value)}
+                        style={{ ...inputStyle, width: "100%", marginTop: 6, fontFamily: "monospace" }}
+                      />
+                    </details>
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    {activeDoc.sections.map((sec) => (
+                      <div key={sec.id} style={{ padding: 12, borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)" }}>
+                        <div style={{ fontWeight: 700, marginBottom: 4 }}>{sec.heading}</div>
+                        <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.55 }}>{sec.body}</div>
+                      </div>
+                    ))}
+                    {!canEditDoc && canRedlineDoc ? (
+                      <div style={{ fontSize: 12, opacity: 0.75 }}>
+                        Direct text editing is locked at this stage; use the Counsel Redline card above to propose tracked amendments.
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+              </section>
+
+              <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 10 }}>
+                <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>
+                  Comments & Legal Notes ({activeDoc.comments.length})
+                </h3>
+                {activeDoc.comments.map((cmt) => (
+                  <div key={cmt.id} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)" }}>
+                    <div style={{ fontSize: 12, fontWeight: 700 }}>
+                      {cmt.authorName} ({cmt.authorRole}) · {cmt.visibility.toUpperCase()}
+                    </div>
+                    <div style={{ fontSize: 13, marginTop: 4 }}>{cmt.body}</div>
+                  </div>
+                ))}
+                {hasPermission(activeMember, activeRole, "document:comment") ? (
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <input
+                      type="text"
+                      value={commentBody}
+                      onChange={(e) => setCommentBody(e.target.value)}
+                      placeholder="Add internal review note or public remark..."
+                      style={{ ...inputStyle, flex: 1 }}
+                    />
+                    <select
+                      aria-label="Comment visibility"
+                      value={commentVisibility}
+                      onChange={(e) => setCommentVisibility(e.target.value as "internal" | "public")}
+                      style={inputStyle}
+                    >
+                      <option value="internal">Internal Only</option>
+                      <option value="public">Public Visible</option>
+                    </select>
+                    <button
+                      type="button"
+                      style={primaryBtnStyle}
+                      onClick={async () => {
+                        if (!commentBody.trim()) return;
+                        await runMutation(
+                          "add_comment",
+                          {
+                            documentId: activeDoc.id,
+                            body: commentBody.trim(),
+                            visibility: commentVisibility,
+                          },
+                          "Adding comment..."
+                        );
+                        setCommentBody("");
+                      }}
+                    >
+                      Post Note
+                    </button>
+                  </div>
+                ) : null}
+              </section>
+            </div>
+          ) : null}
+
+          {resolvedTab === "history" && activeDoc ? (
+            <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+                <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
+                  Revision History & Word Diffs ({activeRevisions.length} versions)
+                </h2>
+                {activeRevisions.length > 0 ? (
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <label style={{ fontSize: 12 }}>
+                      From:
+                      <select
+                        value={diffBaseVersion}
+                        onChange={(e) => setDiffBaseVersion(Number(e.target.value))}
+                        style={{ ...inputStyle, marginLeft: 4 }}
+                      >
+                        {activeRevisions.map((r) => (
+                          <option key={r.id} value={r.versionNumber}>
+                            v{r.versionNumber} ({r.actionType})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label style={{ fontSize: 12 }}>
+                      To:
+                      <select
+                        value={diffCompareVersion}
+                        onChange={(e) => setDiffCompareVersion(Number(e.target.value))}
+                        style={{ ...inputStyle, marginLeft: 4 }}
+                      >
+                        {activeRevisions.map((r) => (
+                          <option key={r.id} value={r.versionNumber}>
+                            v{r.versionNumber} ({r.actionType})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                ) : null}
+              </div>
+
+              {computedDiffs.length > 0 ? (
+                <div style={{ padding: 12, borderRadius: 10, border: "1px solid var(--ow-border, #e2e8f0)" }}>
+                  <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
+                    Diff: v{diffBaseVersion} &rarr; v{diffCompareVersion}
+                  </div>
+                  {computedDiffs.map((sd) => (
+                    <div key={sd.sectionId} style={{ marginBottom: 10 }}>
+                      <div style={{ fontSize: 13, fontWeight: 700 }}>
+                        {sd.heading} ({sd.status})
+                      </div>
+                      <div style={{ fontSize: 13, lineHeight: 1.6 }}>
+                        {sd.chunks.map((c, idx) => {
+                          if (c.op === "remove") {
+                            return (
+                              <del key={idx} style={{ background: "#fee2e2", color: "#991b1b" }}>
+                                {c.text}
+                              </del>
+                            );
+                          }
+                          if (c.op === "add") {
+                            return (
+                              <ins key={idx} style={{ background: "#dcfce7", color: "#166534" }}>
+                                {c.text}
+                              </ins>
+                            );
+                          }
+                          return <span key={idx}>{c.text}</span>;
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {[...activeRevisions].reverse().map((rev) => (
+                  <div key={rev.id} style={{ padding: 12, borderRadius: 10, border: "1px solid var(--ow-border, #e2e8f0)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 700 }}>
+                        v{rev.versionNumber} · {rev.stageName} · {rev.actionType}
+                      </div>
+                      <div style={{ fontSize: 13 }}>{rev.summary}</div>
+                      <div style={{ fontSize: 11, opacity: 0.7 }}>
+                        {rev.actorName} ({rev.actorRole}) · {rev.timestamp} ·{" "}
+                        {rev.publicVisible ? "Public-safe milestone" : "Internal only"}
+                      </div>
+                    </div>
+                    {hasPermission(activeMember, activeRole, "workflow:override") ? (
+                      <button
+                        type="button"
+                        style={btnStyle}
+                        onClick={() =>
+                          runMutation(
+                            "restore_revision",
+                            { documentId: activeDoc.id, versionNumber: rev.versionNumber },
+                            `Restoring v${rev.versionNumber}...`
+                          )
+                        }
+                      >
+                        Restore v{rev.versionNumber}
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          {resolvedTab === "workflow" && activeWorkflow ? (
+            <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
+                    Workflow Designer: {activeWorkflow.name}
+                  </h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 13, opacity: 0.78 }}>
+                    {activeWorkflow.description}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  style={btnStyle}
+                  onClick={() =>
+                    runMutation(
+                      "save_workflow",
+                      {
+                        workflow: {
+                          ...activeWorkflow,
+                          id: `wf-custom-${Date.now().toString(36)}`,
+                          name: `${activeWorkflow.name} (Template Copy)`,
+                          isTemplate: true,
+                        },
+                      },
+                      "Saving workflow template..."
+                    )
+                  }
+                >
+                  Save as Workflow Template
+                </button>
+              </div>
+
+              <div>
+                <h3 style={{ fontSize: 15, marginBottom: 8 }}>Stages ({activeWorkflow.stages.length})</h3>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
+                  {[...activeWorkflow.stages]
+                    .sort((a, b) => a.order - b.order)
+                    .map((st) => (
+                      <div key={st.id} style={{ padding: 12, borderRadius: 10, border: "1px solid var(--ow-border, #e2e8f0)" }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", color: "#0284c7" }}>
+                          Step {st.order} · {st.kind}
+                        </div>
+                        <div style={{ fontWeight: 700, marginTop: 2 }}>{st.name}</div>
+                        <div style={{ fontSize: 12, opacity: 0.78, marginTop: 4 }}>{st.description}</div>
+                        <div style={{ fontSize: 11, marginTop: 6 }}>
+                          Approvers: {st.approverRoles.join(", ") || "None"}
+                        </div>
+                      </div>
+                    ))}
+                </div>
+
+                <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+                  <input
+                    type="text"
+                    placeholder="New stage name (e.g. Budget Audit)"
+                    value={newStageName}
+                    onChange={(e) => setNewStageName(e.target.value)}
+                    style={inputStyle}
+                  />
+                  <select
+                    value={newStageKind}
+                    onChange={(e) => setNewStageKind(e.target.value as WorkflowStage["kind"])}
+                    style={inputStyle}
+                  >
+                    <option value="draft">Draft</option>
+                    <option value="review">Review / Redline</option>
+                    <option value="approval">Approval Gate</option>
+                    <option value="vote">Vote</option>
+                    <option value="publish">Publish</option>
+                    <option value="terminal">Terminal</option>
+                  </select>
+                  <button
+                    type="button"
+                    style={primaryBtnStyle}
+                    onClick={async () => {
+                      if (!newStageName.trim()) return;
+                      const id = `stage-${Date.now().toString(36)}`;
+                      const nextStage: WorkflowStage = {
+                        id,
+                        name: newStageName.trim(),
+                        description: "Custom workflow stage",
+                        order: activeWorkflow.stages.length + 1,
+                        kind: newStageKind,
+                        editableByRoles: ["chief_clerk_admin"],
+                        redlineByRoles: ["chief_clerk_admin", "legislative_counsel"],
+                        approverRoles: ["chief_clerk_admin", "legislative_counsel", "committee_chair"],
+                        voterRoles: ["chief_clerk_admin", "committee_chair", "bill_sponsor", "floor_member"],
+                        requiredApprovals: 1,
+                      };
+                      await runMutation(
+                        "save_workflow",
+                        {
+                          workflow: {
+                            ...activeWorkflow,
+                            version: activeWorkflow.version + 1,
+                            stages: [...activeWorkflow.stages, nextStage],
+                          },
+                        },
+                        "Adding workflow stage..."
+                      );
+                      setNewStageName("");
+                    }}
+                  >
+                    + Add Stage
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <h3 style={{ fontSize: 15, marginBottom: 8 }}>
+                  Automated Routing Transitions ({activeWorkflow.transitions.length})
+                </h3>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {activeWorkflow.transitions.map((tr) => (
+                    <div key={tr.id} style={{ padding: 8, borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)", fontSize: 13 }}>
+                      <strong>{tr.label}</strong>: <code>{tr.fromStageId}</code> &rarr; <code>{tr.toStageId}</code>{" "}
+                      ({tr.trigger}
+                      {tr.condition ? `, if ${tr.condition.field} ${tr.condition.operator} ${String(tr.condition.value ?? "")}` : ""})
+                    </div>
+                  ))}
+                </div>
+                <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                  <input
+                    type="text"
+                    placeholder="Transition label"
+                    value={newTrLabel}
+                    onChange={(e) => setNewTrLabel(e.target.value)}
+                    style={inputStyle}
+                  />
+                  <select value={newTrFrom} onChange={(e) => setNewTrFrom(e.target.value)} style={inputStyle}>
+                    {activeWorkflow.stages.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        From: {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select value={newTrTo} onChange={(e) => setNewTrTo(e.target.value)} style={inputStyle}>
+                    {activeWorkflow.stages.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        To: {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={newTrTrigger}
+                    onChange={(e) => setNewTrTrigger(e.target.value as WorkflowTransition["trigger"])}
+                    style={inputStyle}
+                  >
+                    <option value="approve">On Approve</option>
+                    <option value="reject">On Disapprove</option>
+                    <option value="submit">On Submit</option>
+                    <option value="vote_pass">On Vote Pass</option>
+                    <option value="vote_fail">On Vote Fail</option>
+                  </select>
+                  <button
+                    type="button"
+                    style={primaryBtnStyle}
+                    onClick={async () => {
+                      if (!newTrLabel.trim() || !newTrFrom || !newTrTo) return;
+                      const tr: WorkflowTransition = {
+                        id: `tr-${Date.now().toString(36)}`,
+                        label: newTrLabel.trim(),
+                        fromStageId: newTrFrom,
+                        toStageId: newTrTo,
+                        trigger: newTrTrigger,
+                        allowedRoles: ["*"],
+                        autoExecute: true,
+                      };
+                      await runMutation(
+                        "save_workflow",
+                        {
+                          workflow: {
+                            ...activeWorkflow,
+                            version: activeWorkflow.version + 1,
+                            transitions: [...activeWorkflow.transitions, tr],
+                          },
+                        },
+                        "Adding routing rule..."
+                      );
+                      setNewTrLabel("");
+                    }}
+                  >
+                    + Add Auto-Route
+                  </button>
+                </div>
+              </div>
+            </section>
+          ) : null}
+
+          {resolvedTab === "templates" ? (
+            <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 16 }}>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
+                Document Templates & Workflow Templates
+              </h2>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(250px, 1fr))", gap: 12 }}>
+                {workspace.templates.map((tpl) => (
+                  <div key={tpl.id} style={{ padding: 14, borderRadius: 10, border: "1px solid var(--ow-border, #e2e8f0)", display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", color: "#0284c7" }}>
+                      {tpl.domain} · {tpl.documentType}
+                    </div>
+                    <div style={{ fontWeight: 700 }}>{tpl.name}</div>
+                    <div style={{ fontSize: 12, opacity: 0.78 }}>{tpl.description}</div>
+                    {canCreateDoc ? (
+                      <button
+                        type="button"
+                        style={primaryBtnStyle}
+                        onClick={() =>
+                          runMutation(
+                            "create_document",
+                            {
+                              title: `New ${tpl.name}`,
+                              templateId: tpl.id,
+                            },
+                            `Creating document from ${tpl.name}...`
+                          ).then(() => setActiveTab("document"))
+                        }
+                      >
+                        Instantiate Document
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+
+              {canManageTemplates ? (
+                <div style={{ paddingTop: 12, borderTop: "1px solid var(--ow-border, #e2e8f0)", display: "flex", flexDirection: "column", gap: 8 }}>
+                  <h3 style={{ margin: 0, fontSize: 15 }}>Create Custom Document Template</h3>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <input
+                      type="text"
+                      placeholder="Template name"
+                      value={newTplName}
+                      onChange={(e) => setNewTplName(e.target.value)}
+                      style={inputStyle}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Identifier prefix (e.g. ORD)"
+                      value={newTplPrefix}
+                      onChange={(e) => setNewTplPrefix(e.target.value)}
+                      style={inputStyle}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Initial section heading"
+                      value={newTplSectionHeading}
+                      onChange={(e) => setNewTplSectionHeading(e.target.value)}
+                      style={inputStyle}
+                    />
+                  </div>
+                  <textarea
+                    rows={2}
+                    placeholder="Initial boilerplate text..."
+                    value={newTplSectionBody}
+                    onChange={(e) => setNewTplSectionBody(e.target.value)}
+                    style={inputStyle}
+                  />
+                  <button
+                    type="button"
+                    style={{ ...primaryBtnStyle, alignSelf: "flex-start" }}
+                    onClick={async () => {
+                      if (!newTplName.trim()) return;
+                      const now = new Date().toISOString();
+                      const tpl: DocumentTemplate = {
+                        id: `tpl-${Date.now().toString(36)}`,
+                        name: newTplName.trim(),
+                        description: "Custom organization template",
+                        domain: workspace.tenant.domain,
+                        documentType: "Custom Document",
+                        defaultWorkflowId: activeWorkflow?.id ?? workspace.workflows[0].id,
+                        identifierPrefix: newTplPrefix.trim() || "DOC",
+                        fields: [],
+                        defaultSections: [
+                          {
+                            id: "sec-1",
+                            heading: newTplSectionHeading.trim() || "Section 1",
+                            body: newTplSectionBody,
+                            order: 1,
+                          },
+                        ],
+                        createdAt: now,
+                        updatedAt: now,
+                      };
+                      await runMutation("save_template", { template: tpl }, "Saving document template...");
+                      setNewTplName("");
+                      setNewTplSectionBody("");
+                    }}
+                  >
+                    Save Document Template
+                  </button>
+                </div>
+              ) : null}
+            </section>
+          ) : null}
+
+          {resolvedTab === "permissions" && canManageUsers ? (
+            <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 18 }}>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
+                Permissions Matrix & Member Administration
+              </h2>
+
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                  <thead>
+                    <tr>
+                      <th style={{ textAlign: "left", padding: 6, borderBottom: "1px solid var(--ow-border, #cbd5e1)" }}>
+                        Permission
+                      </th>
+                      {workspace.roles.map((r) => (
+                        <th key={r.id} style={{ textAlign: "center", padding: 6, borderBottom: "1px solid var(--ow-border, #cbd5e1)" }}>
+                          {r.name}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ALL_PERMISSIONS.map((perm) => (
+                      <tr key={perm}>
+                        <td style={{ padding: 6, borderBottom: "1px solid var(--ow-border, #e2e8f0)" }}>
+                          <code>{perm}</code>
+                        </td>
+                        {workspace.roles.map((role) => {
+                          const checked = role.permissions.includes(perm);
+                          return (
+                            <td key={role.id} style={{ textAlign: "center", padding: 6, borderBottom: "1px solid var(--ow-border, #e2e8f0)" }}>
+                              <input
+                                type="checkbox"
+                                aria-label={`${role.name} ${perm}`}
+                                checked={checked}
+                                onChange={() => {
+                                  const nextPerms = checked
+                                    ? role.permissions.filter((p) => p !== perm)
+                                    : [...role.permissions, perm];
+                                  runMutation(
+                                    "save_role",
+                                    { role: { ...role, permissions: nextPerms } },
+                                    `Updating ${role.name} permissions...`
+                                  );
+                                }}
+                              />
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div>
+                <h3 style={{ fontSize: 15, marginBottom: 8 }}>Tenant Members ({workspace.members.length})</h3>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {workspace.members.map((m) => {
+                    const mRole = workspace.roles.find((r) => r.id === m.roleId);
+                    const eff = resolveEffectivePermissions(m, mRole);
+                    return (
+                      <div key={m.uid} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 13 }}>
+                            {m.displayName} {m.isSimulatedPersona ? "(Demo Persona)" : ""}
+                          </div>
+                          <div style={{ fontSize: 12, opacity: 0.75 }}>
+                            {m.email} · {eff.size} active permissions
+                          </div>
+                        </div>
+                        <select
+                          aria-label={`Role for ${m.displayName}`}
+                          value={m.roleId}
+                          onChange={(e) =>
+                            runMutation(
+                              "update_member_permissions",
+                              { targetUid: m.uid, roleId: e.target.value },
+                              `Assigning role to ${m.displayName}...`
+                            )
+                          }
+                          style={inputStyle}
+                        >
+                          {workspace.roles.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+                  <input
+                    type="text"
+                    placeholder="New member display name"
+                    value={newMemberName}
+                    onChange={(e) => setNewMemberName(e.target.value)}
+                    style={inputStyle}
+                  />
+                  <input
+                    type="email"
+                    placeholder="Email address"
+                    value={newMemberEmail}
+                    onChange={(e) => setNewMemberEmail(e.target.value)}
+                    style={inputStyle}
+                  />
+                  <select
+                    aria-label="New member role"
+                    value={newMemberRoleId}
+                    onChange={(e) => setNewMemberRoleId(e.target.value)}
+                    style={inputStyle}
+                  >
+                    {workspace.roles.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    style={primaryBtnStyle}
+                    onClick={async () => {
+                      if (!newMemberName.trim() || !newMemberEmail.trim()) return;
+                      await runMutation(
+                        "upsert_member",
+                        {
+                          member: {
+                            uid: `user-${Date.now().toString(36)}`,
+                            displayName: newMemberName.trim(),
+                            email: newMemberEmail.trim(),
+                            roleId: newMemberRoleId || workspace.roles[0].id,
+                            joinedAt: new Date().toISOString(),
+                          },
+                        },
+                        "Adding member..."
+                      );
+                      setNewMemberName("");
+                      setNewMemberEmail("");
+                    }}
+                  >
+                    + Add User
+                  </button>
+                </div>
+              </div>
+            </section>
+          ) : null}
+
+          {resolvedTab === "publish" && canPublishPublic && activeDoc ? (
+            <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 14 }}>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
+                Clerk Public Portal Publishing
+              </h2>
+              <p style={{ margin: 0, fontSize: 13, opacity: 0.8 }}>
+                Publishing creates a clean snapshot of <strong>{activeDoc.identifier}</strong> without internal comments or pending counsel redlines, and exposes only public-safe history and live roll-call votes.
+              </p>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  style={primaryBtnStyle}
+                  onClick={() =>
+                    runMutation(
+                      "publish_clean",
+                      { documentId: activeDoc.id },
+                      "Publishing clean document to Public Portal..."
+                    )
+                  }
+                >
+                  {activeDoc.publicRelease.published
+                    ? "Update Published Clean Snapshot"
+                    : "Publish Clean Snapshot to Public Portal"}
+                </button>
+                {activeDoc.publicRelease.published &&
+                hasPermission(activeMember, activeRole, "public:unpublish") ? (
+                  <button
+                    type="button"
+                    style={{ ...btnStyle, borderColor: "#b91c1c", color: "#b91c1c" }}
+                    onClick={() =>
+                      runMutation(
+                        "unpublish_clean",
+                        { documentId: activeDoc.id },
+                        "Removing from Public Portal..."
+                      )
+                    }
+                  >
+                    Unpublish from Public Portal
+                  </button>
+                ) : null}
+              </div>
+
+              <div style={{ paddingTop: 10, borderTop: "1px solid var(--ow-border, #e2e8f0)" }}>
+                <h3 style={{ fontSize: 14, margin: "0 0 8px" }}>
+                  Currently Published Releases ({workspace.publicReleases.length})
+                </h3>
+                {workspace.publicReleases.map((rel) => (
+                  <div key={rel.documentId} style={{ fontSize: 13, padding: "6px 0" }}>
+                    <strong>{rel.identifier}</strong>: {rel.title} · Clean v{rel.publishedVersion} ·{" "}
+                    {rel.stageName}
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : null}
+        </main>
+      </div>
+    </div>
+  );
+}

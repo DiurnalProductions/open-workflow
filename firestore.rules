@@ -1,0 +1,605 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isGlobalAdmin() {
+      return isAuthenticated() && request.auth.token.admin == true;
+    }
+
+    function tenantPath(tenantId) {
+      return /databases/$(database)/documents/openWorkflowTenants/$(tenantId);
+    }
+
+    function tenantExists(tenantId) {
+      return exists(tenantPath(tenantId));
+    }
+
+    function getTenantData(tenantId) {
+      return get(tenantPath(tenantId)).data;
+    }
+
+    function isTenantOwner(tenantId) {
+      return isAuthenticated() &&
+        tenantExists(tenantId) &&
+        getTenantData(tenantId).ownerUid == request.auth.uid;
+    }
+
+    function memberPath(tenantId, uid) {
+      return /databases/$(database)/documents/openWorkflowTenants/$(tenantId)/members/$(uid);
+    }
+
+    function isTenantMember(tenantId) {
+      return isAuthenticated() &&
+        tenantExists(tenantId) &&
+        exists(memberPath(tenantId, request.auth.uid));
+    }
+
+    function isPermRevoked(memberData, perm) {
+      return 'permissionOverrides' in memberData &&
+        memberData.permissionOverrides is map &&
+        'revoke' in memberData.permissionOverrides &&
+        memberData.permissionOverrides.revoke is list &&
+        perm in memberData.permissionOverrides.revoke;
+    }
+
+    function isPermGranted(memberData, perm) {
+      return 'permissionOverrides' in memberData &&
+        memberData.permissionOverrides is map &&
+        'grant' in memberData.permissionOverrides &&
+        memberData.permissionOverrides.grant is list &&
+        perm in memberData.permissionOverrides.grant;
+    }
+
+    function getRolePerms(tenantId, roleId) {
+      let rolePath = /databases/$(database)/documents/openWorkflowTenants/$(tenantId)/roles/$(roleId);
+      return (roleId is string && roleId.size() > 0 && exists(rolePath) && get(rolePath).data.permissions is list)
+        ? get(rolePath).data.permissions
+        : [];
+    }
+
+    function hasEffectivePerm(memberData, rolePerms, perm) {
+      return !isPermRevoked(memberData, perm) &&
+        (isPermGranted(memberData, perm) || perm in rolePerms);
+    }
+
+    function checkMemberPerm(tenantId, perm) {
+      let mp = memberPath(tenantId, request.auth.uid);
+      let memberData = get(mp).data;
+      let rolePerms = getRolePerms(tenantId, memberData.roleId);
+      return hasEffectivePerm(memberData, rolePerms, perm);
+    }
+
+    function hasMemberPermission(tenantId, perm) {
+      return isAuthenticated() &&
+        exists(memberPath(tenantId, request.auth.uid)) &&
+        checkMemberPerm(tenantId, perm);
+    }
+
+    function hasTenantPerm(tenantId, perm) {
+      return tenantExists(tenantId) &&
+        (isGlobalAdmin() || isTenantOwner(tenantId) || hasMemberPermission(tenantId, perm));
+    }
+
+    function checkMemberWorkflowWritePerm(tenantId) {
+      let mp = memberPath(tenantId, request.auth.uid);
+      let m = get(mp).data;
+      let rp = getRolePerms(tenantId, m.roleId);
+      return hasEffectivePerm(m, rp, 'workflow:design') ||
+        hasEffectivePerm(m, rp, 'template:manage');
+    }
+
+    function hasWorkflowWritePerm(tenantId) {
+      return tenantExists(tenantId) &&
+        (isGlobalAdmin() ||
+         isTenantOwner(tenantId) ||
+         (isAuthenticated() &&
+          exists(memberPath(tenantId, request.auth.uid)) &&
+          checkMemberWorkflowWritePerm(tenantId)));
+    }
+
+    function checkMemberAnyDocUpdatePerm(tenantId) {
+      let mp = memberPath(tenantId, request.auth.uid);
+      let m = get(mp).data;
+      let rp = getRolePerms(tenantId, m.roleId);
+      return hasEffectivePerm(m, rp, 'document:edit') ||
+        hasEffectivePerm(m, rp, 'document:redline') ||
+        hasEffectivePerm(m, rp, 'document:comment') ||
+        hasEffectivePerm(m, rp, 'workflow:transition') ||
+        hasEffectivePerm(m, rp, 'workflow:approve') ||
+        hasEffectivePerm(m, rp, 'workflow:reject') ||
+        hasEffectivePerm(m, rp, 'workflow:vote') ||
+        hasEffectivePerm(m, rp, 'workflow:override') ||
+        hasEffectivePerm(m, rp, 'public:publish') ||
+        hasEffectivePerm(m, rp, 'public:unpublish');
+    }
+
+    function hasAnyDocUpdatePerm(tenantId) {
+      return tenantExists(tenantId) &&
+        (isGlobalAdmin() ||
+         isTenantOwner(tenantId) ||
+         (isAuthenticated() &&
+          exists(memberPath(tenantId, request.auth.uid)) &&
+          checkMemberAnyDocUpdatePerm(tenantId)));
+    }
+
+    function checkMemberAnyRevisionCreatePerm(tenantId) {
+      let mp = memberPath(tenantId, request.auth.uid);
+      let m = get(mp).data;
+      let rp = getRolePerms(tenantId, m.roleId);
+      return hasEffectivePerm(m, rp, 'document:create') ||
+        hasEffectivePerm(m, rp, 'document:edit') ||
+        hasEffectivePerm(m, rp, 'document:redline') ||
+        hasEffectivePerm(m, rp, 'document:comment') ||
+        hasEffectivePerm(m, rp, 'workflow:transition') ||
+        hasEffectivePerm(m, rp, 'workflow:approve') ||
+        hasEffectivePerm(m, rp, 'workflow:reject') ||
+        hasEffectivePerm(m, rp, 'workflow:vote') ||
+        hasEffectivePerm(m, rp, 'workflow:override') ||
+        hasEffectivePerm(m, rp, 'public:publish') ||
+        hasEffectivePerm(m, rp, 'public:unpublish');
+    }
+
+    function hasAnyRevisionCreatePerm(tenantId) {
+      return tenantExists(tenantId) &&
+        (isGlobalAdmin() ||
+         isTenantOwner(tenantId) ||
+         (isAuthenticated() &&
+          exists(memberPath(tenantId, request.auth.uid)) &&
+          checkMemberAnyRevisionCreatePerm(tenantId)));
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalStr(data, field, minLen, maxLen) {
+      return !(field in data) || isValidStr(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 10 &&
+        dateStr.size() <= 64 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*$");
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() >= 8 &&
+        url.size() <= 2048 &&
+        (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidDomain(domain) {
+      return domain in ['government', 'corporate', 'household', 'custom'];
+    }
+
+    function isValidPermissionList(perms) {
+      return perms is list &&
+        perms.size() <= 20 &&
+        perms.hasOnly([
+          'document:create',
+          'document:read',
+          'document:edit',
+          'document:redline',
+          'document:comment',
+          'document:export',
+          'workflow:design',
+          'workflow:transition',
+          'workflow:approve',
+          'workflow:reject',
+          'workflow:override',
+          'workflow:vote',
+          'public:publish',
+          'public:unpublish',
+          'template:manage',
+          'users:manage',
+          'tenant:manage'
+        ]);
+    }
+
+    function isValidGithubMirror(gm) {
+      return gm is map &&
+        hasOnlyAllowedFields(gm, ['enabled', 'owner', 'repo', 'branch', 'basePath']) &&
+        hasRequiredFields(gm, ['enabled', 'owner', 'repo', 'branch']) &&
+        gm.enabled is bool &&
+        isValidStr(gm.owner, 0, 128) &&
+        isValidStr(gm.repo, 0, 128) &&
+        isValidStr(gm.branch, 0, 128) &&
+        isValidOptionalStr(gm, 'basePath', 0, 256);
+    }
+
+    function isValidTenant(data, tenantId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'name', 'slug', 'domain', 'publicPortalEnabled',
+          'publicPortalTitle', 'publicPortalDescription', 'ownerUid',
+          'createdAt', 'updatedAt', 'githubMirror'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'name', 'slug', 'domain', 'publicPortalEnabled',
+          'publicPortalTitle', 'publicPortalDescription', 'ownerUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidStr(data.id, 1, 128) &&
+        data.id == tenantId &&
+        isValidStr(data.name, 1, 200) &&
+        isValidStr(data.slug, 1, 128) &&
+        isValidDomain(data.domain) &&
+        data.publicPortalEnabled is bool &&
+        isValidStr(data.publicPortalTitle, 0, 200) &&
+        isValidStr(data.publicPortalDescription, 0, 2000) &&
+        isValidStr(data.ownerUid, 1, 128) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt) &&
+        (!('githubMirror' in data) || isValidGithubMirror(data.githubMirror));
+    }
+
+    function isValidRole(data, roleId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'name', 'description', 'uiProfile', 'permissions', 'isSystem'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'name', 'description', 'uiProfile', 'permissions'
+        ]) &&
+        isValidStr(data.id, 1, 128) &&
+        data.id == roleId &&
+        isValidStr(data.name, 1, 128) &&
+        isValidStr(data.description, 0, 1000) &&
+        data.uiProfile in ['admin', 'counsel', 'legislator', 'basic', 'public'] &&
+        isValidPermissionList(data.permissions) &&
+        (!('isSystem' in data) || data.isSystem is bool);
+    }
+
+    function isValidPermissionOverrides(overrides) {
+      return overrides is map &&
+        hasOnlyAllowedFields(overrides, ['grant', 'revoke']) &&
+        hasRequiredFields(overrides, ['grant', 'revoke']) &&
+        isValidPermissionList(overrides.grant) &&
+        isValidPermissionList(overrides.revoke);
+    }
+
+    function isValidMember(data, memberUid) {
+      return hasOnlyAllowedFields(data, [
+          'uid', 'email', 'displayName', 'title', 'roleId',
+          'permissionOverrides', 'isSimulatedPersona', 'joinedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'uid', 'email', 'displayName', 'roleId', 'joinedAt'
+        ]) &&
+        isValidStr(data.uid, 1, 128) &&
+        data.uid == memberUid &&
+        isValidEmail(data.email) &&
+        isValidStr(data.displayName, 1, 128) &&
+        isValidOptionalStr(data, 'title', 0, 128) &&
+        isValidStr(data.roleId, 1, 128) &&
+        (!('permissionOverrides' in data) || isValidPermissionOverrides(data.permissionOverrides)) &&
+        (!('isSimulatedPersona' in data) || data.isSimulatedPersona is bool) &&
+        isValidDateString(data.joinedAt);
+    }
+
+    function isValidWorkflow(data, workflowId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'name', 'description', 'domain', 'version', 'isTemplate',
+          'stages', 'transitions', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'name', 'domain', 'version', 'isTemplate', 'stages', 'transitions'
+        ]) &&
+        isValidStr(data.id, 1, 128) &&
+        data.id == workflowId &&
+        isValidStr(data.name, 1, 200) &&
+        isValidOptionalStr(data, 'description', 0, 2000) &&
+        isValidDomain(data.domain) &&
+        data.version is int &&
+        data.version >= 1 &&
+        data.version <= 100000 &&
+        data.isTemplate is bool &&
+        data.stages is list &&
+        data.stages.size() >= 1 &&
+        data.stages.size() <= 50 &&
+        data.transitions is list &&
+        data.transitions.size() <= 200 &&
+        isValidOptionalStr(data, 'createdBy', 1, 128) &&
+        (!('createdAt' in data) || isValidDateString(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidDateString(data.updatedAt));
+    }
+
+    function isValidTemplate(data, templateId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'name', 'description', 'domain', 'documentType',
+          'defaultWorkflowId', 'identifierPrefix', 'fields', 'defaultSections',
+          'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'name', 'domain', 'documentType', 'defaultWorkflowId',
+          'fields', 'defaultSections'
+        ]) &&
+        isValidStr(data.id, 1, 128) &&
+        data.id == templateId &&
+        isValidStr(data.name, 1, 200) &&
+        isValidOptionalStr(data, 'description', 0, 2000) &&
+        isValidDomain(data.domain) &&
+        isValidStr(data.documentType, 1, 100) &&
+        isValidStr(data.defaultWorkflowId, 1, 128) &&
+        isValidOptionalStr(data, 'identifierPrefix', 1, 32) &&
+        data.fields is list &&
+        data.fields.size() <= 100 &&
+        data.defaultSections is list &&
+        data.defaultSections.size() <= 100 &&
+        (!('createdAt' in data) || isValidDateString(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidDateString(data.updatedAt));
+    }
+
+    function isValidDocumentPublicRelease(pr) {
+      return pr is map &&
+        hasOnlyAllowedFields(pr, [
+          'published', 'publishedVersion', 'publishedAt',
+          'publishedByUid', 'publishedByName', 'githubMirrorUrl'
+        ]) &&
+        'published' in pr &&
+        pr.published is bool &&
+        (!('publishedVersion' in pr) || (pr.publishedVersion is int && pr.publishedVersion >= 1 && pr.publishedVersion <= 100000)) &&
+        (!('publishedAt' in pr) || isValidDateString(pr.publishedAt)) &&
+        isValidOptionalStr(pr, 'publishedByUid', 1, 128) &&
+        isValidOptionalStr(pr, 'publishedByName', 1, 128) &&
+        (!('githubMirrorUrl' in pr) || isValidUrl(pr.githubMirrorUrl));
+    }
+
+    function isValidDocument(data, tenantId, documentId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'tenantId', 'identifier', 'title', 'subtitle', 'documentType',
+          'templateId', 'workflowId', 'currentStageId', 'status', 'versionNumber',
+          'sections', 'metadata', 'amendments', 'comments', 'approvals', 'votes',
+          'publicRelease', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'tenantId', 'identifier', 'title', 'documentType', 'workflowId',
+          'currentStageId', 'status', 'versionNumber', 'sections', 'metadata',
+          'amendments', 'comments', 'approvals', 'votes', 'publicRelease',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidStr(data.id, 1, 128) &&
+        data.id == documentId &&
+        isValidStr(data.tenantId, 1, 128) &&
+        data.tenantId == tenantId &&
+        isValidStr(data.identifier, 1, 64) &&
+        isValidStr(data.title, 1, 300) &&
+        isValidOptionalStr(data, 'subtitle', 0, 500) &&
+        isValidStr(data.documentType, 1, 100) &&
+        isValidOptionalStr(data, 'templateId', 1, 128) &&
+        isValidStr(data.workflowId, 1, 128) &&
+        isValidStr(data.currentStageId, 1, 128) &&
+        data.status in ['active', 'completed', 'rejected', 'archived'] &&
+        data.versionNumber is int &&
+        data.versionNumber >= 1 &&
+        data.versionNumber <= 100000 &&
+        data.sections is list &&
+        data.sections.size() <= 200 &&
+        data.metadata is map &&
+        data.metadata.size() <= 100 &&
+        data.amendments is list &&
+        data.amendments.size() <= 500 &&
+        data.comments is list &&
+        data.comments.size() <= 1000 &&
+        data.approvals is list &&
+        data.approvals.size() <= 200 &&
+        data.votes is list &&
+        data.votes.size() <= 50 &&
+        isValidDocumentPublicRelease(data.publicRelease) &&
+        isValidStr(data.createdByUid, 1, 128) &&
+        isValidOptionalStr(data, 'createdByName', 1, 128) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidRevisionSnapshot(snap) {
+      return snap is map &&
+        hasOnlyAllowedFields(snap, ['title', 'subtitle', 'sections', 'metadata']) &&
+        hasRequiredFields(snap, ['title', 'sections', 'metadata']) &&
+        isValidStr(snap.title, 1, 300) &&
+        isValidOptionalStr(snap, 'subtitle', 0, 500) &&
+        snap.sections is list &&
+        snap.sections.size() <= 200 &&
+        snap.metadata is map &&
+        snap.metadata.size() <= 100;
+    }
+
+    function isValidRevision(data, revisionId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'documentId', 'versionNumber', 'stageId', 'stageName',
+          'actorUid', 'actorName', 'actorRole', 'actionType', 'summary',
+          'publicVisible', 'timestamp', 'snapshot', 'diffs'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'documentId', 'versionNumber', 'stageId', 'actorUid',
+          'actionType', 'summary', 'publicVisible', 'timestamp', 'snapshot', 'diffs'
+        ]) &&
+        isValidStr(data.id, 1, 128) &&
+        data.id == revisionId &&
+        isValidStr(data.documentId, 1, 128) &&
+        data.versionNumber is int &&
+        data.versionNumber >= 1 &&
+        data.versionNumber <= 100000 &&
+        isValidStr(data.stageId, 1, 128) &&
+        isValidOptionalStr(data, 'stageName', 1, 200) &&
+        isValidStr(data.actorUid, 1, 128) &&
+        isValidOptionalStr(data, 'actorName', 1, 128) &&
+        isValidOptionalStr(data, 'actorRole', 1, 128) &&
+        data.actionType in [
+          'create', 'edit', 'redline_proposed', 'redline_accepted',
+          'redline_rejected', 'comment', 'submit', 'approve', 'reject',
+          'transition', 'vote_opened', 'vote_cast', 'vote_closed',
+          'clerk_override', 'restore', 'publish', 'unpublish'
+        ] &&
+        isValidStr(data.summary, 0, 2000) &&
+        data.publicVisible is bool &&
+        isValidDateString(data.timestamp) &&
+        isValidRevisionSnapshot(data.snapshot) &&
+        data.diffs is list &&
+        data.diffs.size() <= 200;
+    }
+
+    function isValidPublicRelease(data, tenantId, documentId) {
+      return hasOnlyAllowedFields(data, [
+          'documentId', 'tenantId', 'identifier', 'title', 'subtitle',
+          'documentType', 'published', 'publishedVersion', 'publishedAt',
+          'publishedByUid', 'publishedByName', 'stageName', 'statusLabel',
+          'cleanSections', 'metadata', 'publicHistory', 'activeVote',
+          'closedVotes', 'githubMirrorUrl'
+        ]) &&
+        hasRequiredFields(data, [
+          'documentId', 'tenantId', 'identifier', 'title', 'published',
+          'publishedVersion', 'publishedAt', 'cleanSections', 'publicHistory',
+          'closedVotes'
+        ]) &&
+        isValidStr(data.documentId, 1, 128) &&
+        data.documentId == documentId &&
+        isValidStr(data.tenantId, 1, 128) &&
+        data.tenantId == tenantId &&
+        isValidStr(data.identifier, 1, 64) &&
+        isValidStr(data.title, 1, 300) &&
+        isValidOptionalStr(data, 'subtitle', 0, 500) &&
+        isValidOptionalStr(data, 'documentType', 1, 100) &&
+        data.published is bool &&
+        data.publishedVersion is int &&
+        data.publishedVersion >= 1 &&
+        data.publishedVersion <= 100000 &&
+        isValidDateString(data.publishedAt) &&
+        isValidOptionalStr(data, 'publishedByUid', 1, 128) &&
+        isValidOptionalStr(data, 'publishedByName', 1, 128) &&
+        isValidOptionalStr(data, 'stageName', 1, 200) &&
+        isValidOptionalStr(data, 'statusLabel', 1, 100) &&
+        data.cleanSections is list &&
+        data.cleanSections.size() <= 200 &&
+        (!('metadata' in data) || (data.metadata is map && data.metadata.size() <= 100)) &&
+        data.publicHistory is list &&
+        data.publicHistory.size() <= 500 &&
+        (!('activeVote' in data) || data.activeVote is map) &&
+        data.closedVotes is list &&
+        data.closedVotes.size() <= 50 &&
+        (!('githubMirrorUrl' in data) || isValidUrl(data.githubMirrorUrl));
+    }
+
+    match /openWorkflowTenants/{tenantId} {
+      allow read: if isGlobalAdmin() ||
+        (isAuthenticated() && resource.data.ownerUid == request.auth.uid) ||
+        isTenantMember(tenantId) ||
+        resource.data.publicPortalEnabled == true;
+      allow create: if isAuthenticated() &&
+        isValidTenant(request.resource.data, tenantId) &&
+        (isGlobalAdmin() || request.resource.data.ownerUid == request.auth.uid);
+      allow update: if isValidTenant(request.resource.data, tenantId) &&
+        areImmutableFieldsUnchanged(['id', 'createdAt']) &&
+        (isGlobalAdmin() ||
+         isTenantOwner(tenantId) ||
+         (hasTenantPerm(tenantId, 'tenant:manage') && areImmutableFieldsUnchanged(['ownerUid'])));
+      allow delete: if isGlobalAdmin() || isTenantOwner(tenantId);
+
+      match /roles/{roleId} {
+        allow read: if tenantExists(tenantId) &&
+          (isGlobalAdmin() || isTenantOwner(tenantId) || isTenantMember(tenantId));
+        allow create: if hasTenantPerm(tenantId, 'users:manage') &&
+          isValidRole(request.resource.data, roleId);
+        allow update: if hasTenantPerm(tenantId, 'users:manage') &&
+          isValidRole(request.resource.data, roleId) &&
+          areImmutableFieldsUnchanged(['id']);
+        allow delete: if hasTenantPerm(tenantId, 'users:manage');
+      }
+
+      match /members/{uid} {
+        allow read: if tenantExists(tenantId) &&
+          (isGlobalAdmin() || isTenantOwner(tenantId) || isTenantMember(tenantId));
+        allow create: if hasTenantPerm(tenantId, 'users:manage') &&
+          isValidMember(request.resource.data, uid);
+        allow update: if hasTenantPerm(tenantId, 'users:manage') &&
+          isValidMember(request.resource.data, uid) &&
+          areImmutableFieldsUnchanged(['uid', 'joinedAt']);
+        allow delete: if hasTenantPerm(tenantId, 'users:manage');
+      }
+
+      match /workflows/{workflowId} {
+        allow read: if tenantExists(tenantId) &&
+          (isGlobalAdmin() || isTenantOwner(tenantId) || isTenantMember(tenantId));
+        allow create: if hasWorkflowWritePerm(tenantId) &&
+          isValidWorkflow(request.resource.data, workflowId);
+        allow update: if hasWorkflowWritePerm(tenantId) &&
+          isValidWorkflow(request.resource.data, workflowId) &&
+          areImmutableFieldsUnchanged(['id', 'createdAt', 'createdBy']);
+        allow delete: if hasWorkflowWritePerm(tenantId);
+      }
+
+      match /documentTemplates/{templateId} {
+        allow read: if tenantExists(tenantId) &&
+          (isGlobalAdmin() || isTenantOwner(tenantId) || isTenantMember(tenantId));
+        allow create: if hasTenantPerm(tenantId, 'template:manage') &&
+          isValidTemplate(request.resource.data, templateId);
+        allow update: if hasTenantPerm(tenantId, 'template:manage') &&
+          isValidTemplate(request.resource.data, templateId) &&
+          areImmutableFieldsUnchanged(['id', 'createdAt']);
+        allow delete: if hasTenantPerm(tenantId, 'template:manage');
+      }
+
+      match /documents/{documentId} {
+        allow read: if tenantExists(tenantId) &&
+          (isGlobalAdmin() || isTenantOwner(tenantId) || isTenantMember(tenantId));
+        allow create: if hasTenantPerm(tenantId, 'document:create') &&
+          isValidDocument(request.resource.data, tenantId, documentId) &&
+          (isGlobalAdmin() || isTenantOwner(tenantId) || request.resource.data.createdByUid == request.auth.uid);
+        allow update: if hasAnyDocUpdatePerm(tenantId) &&
+          isValidDocument(request.resource.data, tenantId, documentId) &&
+          areImmutableFieldsUnchanged(['id', 'tenantId', 'createdByUid', 'createdAt']) &&
+          request.resource.data.versionNumber >= resource.data.versionNumber;
+        allow delete: if hasTenantPerm(tenantId, 'workflow:override');
+      }
+
+      match /revisions/{revisionId} {
+        allow read: if tenantExists(tenantId) &&
+          (isGlobalAdmin() || isTenantOwner(tenantId) || isTenantMember(tenantId));
+        allow create: if hasAnyRevisionCreatePerm(tenantId) &&
+          isValidRevision(request.resource.data, revisionId) &&
+          (isGlobalAdmin() || isTenantOwner(tenantId) || request.resource.data.actorUid == request.auth.uid);
+        allow update, delete: if false;
+      }
+
+      match /publicReleases/{documentId} {
+        allow read: if (tenantExists(tenantId) &&
+            resource.data.published == true &&
+            getTenantData(tenantId).publicPortalEnabled == true) ||
+          (tenantExists(tenantId) && (isTenantMember(tenantId) || isTenantOwner(tenantId) || isGlobalAdmin()));
+        allow create: if hasTenantPerm(tenantId, 'public:publish') &&
+          isValidPublicRelease(request.resource.data, tenantId, documentId);
+        allow update: if hasTenantPerm(tenantId, 'public:publish') &&
+          isValidPublicRelease(request.resource.data, tenantId, documentId) &&
+          areImmutableFieldsUnchanged(['documentId', 'tenantId']);
+        allow delete: if hasTenantPerm(tenantId, 'public:unpublish');
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

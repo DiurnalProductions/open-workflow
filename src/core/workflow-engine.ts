@@ -1,0 +1,1362 @@
+import type { PublicMirrorAdapter, WorkflowBackendAdapter } from "../adapters/types";
+import { computeDocumentDiff } from "./diff";
+import {
+  assertPermission,
+  canApproveAtStage,
+  canEditAtStage,
+  canRedlineAtStage,
+  canVoteAtStage,
+  hasPermission,
+} from "./permissions";
+import type {
+  ApprovalRecord,
+  DocumentComment,
+  DocumentRevision,
+  DocumentSection,
+  DocumentTemplate,
+  Permission,
+  ProposedAmendment,
+  PublicPortalData,
+  PublicRelease,
+  RoleDefinition,
+  Tenant,
+  TenantMember,
+  TenantWorkspaceState,
+  TransitionCondition,
+  UiProfile,
+  VoteBallot,
+  VoteSession,
+  WorkflowDefinition,
+  WorkflowDocument,
+  WorkflowStage,
+  WorkflowTransition,
+} from "./types";
+
+function makeId(prefix: string): string {
+  const random = Math.random().toString(36).slice(2, 10);
+  const time = Date.now().toString(36);
+  return `${prefix}-${time}-${random}`;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function getPathValue(source: Record<string, unknown>, path: string): unknown {
+  const parts = path.split(".");
+  let cursor: unknown = source;
+  for (const part of parts) {
+    if (cursor && typeof cursor === "object" && part in (cursor as Record<string, unknown>)) {
+      cursor = (cursor as Record<string, unknown>)[part];
+    } else {
+      return undefined;
+    }
+  }
+  return cursor;
+}
+
+export function evaluateCondition(
+  doc: WorkflowDocument,
+  condition?: TransitionCondition
+): boolean {
+  if (!condition) return true;
+  const scope: Record<string, unknown> = {
+    status: doc.status,
+    documentType: doc.documentType,
+    identifier: doc.identifier,
+    currentStageId: doc.currentStageId,
+    metadata: doc.metadata,
+  };
+  const actual = getPathValue(scope, condition.field);
+
+  switch (condition.operator) {
+    case "eq":
+      return actual === condition.value;
+    case "neq":
+      return actual !== condition.value;
+    case "gt":
+      return typeof actual === "number" && typeof condition.value === "number" && actual > condition.value;
+    case "lt":
+      return typeof actual === "number" && typeof condition.value === "number" && actual < condition.value;
+    case "contains":
+      if (typeof actual === "string" && typeof condition.value === "string") {
+        return actual.toLowerCase().includes(condition.value.toLowerCase());
+      }
+      if (Array.isArray(actual)) {
+        return actual.includes(condition.value);
+      }
+      return false;
+    case "truthy":
+      return Boolean(actual);
+    default:
+      return false;
+  }
+}
+
+export interface ActorResolution {
+  member: TenantMember;
+  role: RoleDefinition;
+}
+
+export class WorkflowEngine {
+  readonly backend: WorkflowBackendAdapter;
+  readonly publicMirror?: PublicMirrorAdapter;
+
+  constructor(backend: WorkflowBackendAdapter, publicMirror?: PublicMirrorAdapter) {
+    this.backend = backend;
+    this.publicMirror = publicMirror;
+  }
+
+  async createTenant(tenant: Tenant): Promise<Tenant> {
+    await this.backend.saveTenant(tenant);
+    return tenant;
+  }
+
+  async seedWorkspace(state: TenantWorkspaceState): Promise<TenantWorkspaceState> {
+    if (this.backend.seedWorkspace) {
+      await this.backend.seedWorkspace(state);
+      return state;
+    }
+    await this.backend.saveTenant(state.tenant);
+    for (const role of state.roles) {
+      await this.backend.saveRole(state.tenant.id, role);
+    }
+    for (const member of state.members) {
+      await this.backend.saveMember(state.tenant.id, member);
+    }
+    for (const workflow of state.workflows) {
+      await this.backend.saveWorkflow(state.tenant.id, workflow);
+    }
+    for (const template of state.templates) {
+      await this.backend.saveTemplate(state.tenant.id, template);
+    }
+    for (const doc of state.documents) {
+      await this.backend.saveDocument(state.tenant.id, doc);
+      const revisions = state.revisionsByDocument[doc.id] ?? [];
+      for (const rev of revisions) {
+        await this.backend.appendRevision(state.tenant.id, rev);
+      }
+    }
+    for (const release of state.publicReleases) {
+      await this.backend.savePublicRelease(state.tenant.id, release);
+    }
+    return state;
+  }
+
+  async getTenantWorkspace(tenantId: string): Promise<TenantWorkspaceState> {
+    const tenant = await this.backend.getTenant(tenantId);
+    if (!tenant) {
+      throw new Error(`Tenant "${tenantId}" not found`);
+    }
+    const [roles, members, workflows, templates, documents, publicReleases] = await Promise.all([
+      this.backend.listRoles(tenantId),
+      this.backend.listMembers(tenantId),
+      this.backend.listWorkflows(tenantId),
+      this.backend.listTemplates(tenantId),
+      this.backend.listDocuments(tenantId),
+      this.backend.listPublicReleases(tenantId),
+    ]);
+
+    const revisionsByDocument: Record<string, DocumentRevision[]> = {};
+    for (const doc of documents) {
+      const revs = await this.backend.listRevisions(tenantId, doc.id);
+      revisionsByDocument[doc.id] = revs.sort((a, b) => a.versionNumber - b.versionNumber);
+    }
+
+    return {
+      tenant,
+      roles,
+      members,
+      workflows,
+      templates,
+      documents: documents.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+      revisionsByDocument,
+      publicReleases: publicReleases.filter((r) => r.published),
+    };
+  }
+
+  async resolveActor(tenantId: string, actorUid: string): Promise<ActorResolution> {
+    const member = await this.backend.getMember(tenantId, actorUid);
+    if (!member) {
+      throw new Error(`User "${actorUid}" is not a member of tenant "${tenantId}"`);
+    }
+    const roles = await this.backend.listRoles(tenantId);
+    const role = roles.find((r) => r.id === member.roleId);
+    if (!role) {
+      throw new Error(`Role "${member.roleId}" not found in tenant "${tenantId}"`);
+    }
+    return { member, role };
+  }
+
+  private async getDocAndWorkflow(
+    tenantId: string,
+    documentId: string
+  ): Promise<{ doc: WorkflowDocument; workflow: WorkflowDefinition; stage: WorkflowStage }> {
+    const doc = await this.backend.getDocument(tenantId, documentId);
+    if (!doc) {
+      throw new Error(`Document "${documentId}" not found in tenant "${tenantId}"`);
+    }
+    const workflow = await this.backend.getWorkflow(tenantId, doc.workflowId);
+    if (!workflow) {
+      throw new Error(`Workflow "${doc.workflowId}" not found`);
+    }
+    const stage = workflow.stages.find((s) => s.id === doc.currentStageId);
+    if (!stage) {
+      throw new Error(`Stage "${doc.currentStageId}" not found in workflow "${workflow.id}"`);
+    }
+    return { doc, workflow, stage };
+  }
+
+  private async recordRevision(
+    tenantId: string,
+    doc: WorkflowDocument,
+    stage: WorkflowStage,
+    actor: ActorResolution,
+    actionType: DocumentRevision["actionType"],
+    summary: string,
+    previousSections: DocumentSection[],
+    publicVisible: boolean
+  ): Promise<DocumentRevision> {
+    const rev: DocumentRevision = {
+      id: makeId("rev"),
+      documentId: doc.id,
+      versionNumber: doc.versionNumber,
+      stageId: stage.id,
+      stageName: stage.name,
+      actorUid: actor.member.uid,
+      actorName: actor.member.displayName,
+      actorRole: actor.role.name,
+      actionType,
+      summary,
+      publicVisible,
+      timestamp: nowIso(),
+      snapshot: {
+        title: doc.title,
+        subtitle: doc.subtitle,
+        sections: doc.sections.map((s) => ({ ...s })),
+        metadata: { ...doc.metadata },
+      },
+      diffs: computeDocumentDiff(previousSections, doc.sections),
+    };
+    await this.backend.appendRevision(tenantId, rev);
+    return rev;
+  }
+
+  private pickAutoTransition(
+    doc: WorkflowDocument,
+    workflow: WorkflowDefinition,
+    trigger: WorkflowTransition["trigger"],
+    roleId: string
+  ): WorkflowTransition | undefined {
+    const candidates = workflow.transitions.filter(
+      (t) =>
+        t.fromStageId === doc.currentStageId &&
+        t.trigger === trigger &&
+        t.autoExecute &&
+        (t.allowedRoles.includes(roleId) || t.allowedRoles.includes("*"))
+    );
+    const conditionalMatch = candidates.find((t) => t.condition && evaluateCondition(doc, t.condition));
+    if (conditionalMatch) return conditionalMatch;
+    return candidates.find((t) => !t.condition);
+  }
+
+  private deriveStatusFromStage(stage: WorkflowStage): WorkflowDocument["status"] {
+    if (stage.kind === "terminal") {
+      return stage.id.includes("reject") ? "rejected" : "completed";
+    }
+    return "active";
+  }
+
+  async createDocument(input: {
+    tenantId: string;
+    actorUid: string;
+    title: string;
+    subtitle?: string;
+    identifier?: string;
+    documentType?: string;
+    templateId?: string;
+    workflowId?: string;
+    sections?: DocumentSection[];
+    metadata?: Record<string, unknown>;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "document:create");
+
+    const template = input.templateId
+      ? await this.backend.getTemplate(input.tenantId, input.templateId)
+      : null;
+
+    const workflowId = input.workflowId || template?.defaultWorkflowId;
+    if (!workflowId) {
+      throw new Error("A workflowId or templateId with a defaultWorkflowId is required");
+    }
+    const workflow = await this.backend.getWorkflow(input.tenantId, workflowId);
+    if (!workflow) {
+      throw new Error(`Workflow "${workflowId}" not found`);
+    }
+    const sortedStages = [...workflow.stages].sort((a, b) => a.order - b.order);
+    const initialStage = sortedStages[0];
+    if (!initialStage) {
+      throw new Error(`Workflow "${workflow.id}" has no stages`);
+    }
+
+    const baseMetadata: Record<string, unknown> = {};
+    if (template) {
+      for (const field of template.fields) {
+        if (field.defaultValue !== undefined) {
+          baseMetadata[field.key] = field.defaultValue;
+        }
+      }
+    }
+    const mergedMetadata = { ...baseMetadata, ...(input.metadata ?? {}) };
+    const sections =
+      input.sections && input.sections.length > 0
+        ? input.sections.map((s, idx) => ({ ...s, order: s.order ?? idx + 1 }))
+        : template
+          ? template.defaultSections.map((s) => ({ ...s, id: makeId("sec") }))
+          : [{ id: makeId("sec"), heading: "Section 1. Purpose", body: "", order: 1 }];
+
+    const timestamp = nowIso();
+    const docId = makeId("doc");
+    const identifier =
+      input.identifier ||
+      `${template?.identifierPrefix ?? "DOC"}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    const doc: WorkflowDocument = {
+      id: docId,
+      tenantId: input.tenantId,
+      identifier,
+      title: input.title,
+      subtitle: input.subtitle,
+      documentType: input.documentType || template?.documentType || "Document",
+      templateId: template?.id,
+      workflowId: workflow.id,
+      currentStageId: initialStage.id,
+      status: this.deriveStatusFromStage(initialStage),
+      versionNumber: 1,
+      sections,
+      metadata: mergedMetadata,
+      amendments: [],
+      comments: [],
+      approvals: [],
+      votes: [],
+      publicRelease: { published: false },
+      createdByUid: actor.member.uid,
+      createdByName: actor.member.displayName,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+
+    await this.backend.saveDocument(input.tenantId, doc);
+    await this.recordRevision(
+      input.tenantId,
+      doc,
+      initialStage,
+      actor,
+      "create",
+      `Introduced ${doc.identifier}: ${doc.title}`,
+      [],
+      true
+    );
+    return doc;
+  }
+
+  async updateDocument(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    title?: string;
+    subtitle?: string;
+    identifier?: string;
+    sections?: DocumentSection[];
+    metadata?: Record<string, unknown>;
+    summary?: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    if (!canEditAtStage(actor.member, actor.role, stage)) {
+      assertPermission(actor.member, actor.role, "document:edit", `Cannot edit in stage "${stage.name}"`);
+      throw new Error(`Role "${actor.role.name}" cannot directly edit in stage "${stage.name}"`);
+    }
+
+    const previousSections = doc.sections.map((s) => ({ ...s }));
+    const updated: WorkflowDocument = {
+      ...doc,
+      title: input.title ?? doc.title,
+      subtitle: input.subtitle !== undefined ? input.subtitle : doc.subtitle,
+      identifier: input.identifier ?? doc.identifier,
+      sections: input.sections ? input.sections.map((s, i) => ({ ...s, order: s.order ?? i + 1 })) : doc.sections,
+      metadata: input.metadata ? { ...doc.metadata, ...input.metadata } : doc.metadata,
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      "edit",
+      input.summary || `Updated document content in ${stage.name}`,
+      previousSections,
+      true
+    );
+    return updated;
+  }
+
+  async proposeAmendment(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    sectionId: string;
+    proposedBody: string;
+    rationale: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    if (!canRedlineAtStage(actor.member, actor.role, stage)) {
+      assertPermission(actor.member, actor.role, "document:redline");
+      throw new Error(`Role "${actor.role.name}" cannot propose redlines in stage "${stage.name}"`);
+    }
+
+    const section = doc.sections.find((s) => s.id === input.sectionId);
+    if (!section) {
+      throw new Error(`Section "${input.sectionId}" not found`);
+    }
+
+    const amendment: ProposedAmendment = {
+      id: makeId("amd"),
+      sectionId: section.id,
+      authorUid: actor.member.uid,
+      authorName: actor.member.displayName,
+      authorRole: actor.role.name,
+      rationale: input.rationale,
+      originalBody: section.body,
+      proposedBody: input.proposedBody,
+      status: "pending",
+      createdAt: nowIso(),
+    };
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      amendments: [...doc.amendments, amendment],
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      "redline_proposed",
+      `Proposed redline to "${section.heading}": ${input.rationale}`,
+      doc.sections,
+      false
+    );
+    return updated;
+  }
+
+  async resolveAmendment(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    amendmentId: string;
+    decision: "accepted" | "rejected";
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    if (
+      !canEditAtStage(actor.member, actor.role, stage) &&
+      !hasPermission(actor.member, actor.role, "workflow:approve") &&
+      !hasPermission(actor.member, actor.role, "workflow:override")
+    ) {
+      assertPermission(actor.member, actor.role, "document:edit");
+    }
+
+    const amendment = doc.amendments.find((a) => a.id === input.amendmentId);
+    if (!amendment) {
+      throw new Error(`Amendment "${input.amendmentId}" not found`);
+    }
+    if (amendment.status !== "pending") {
+      throw new Error(`Amendment "${input.amendmentId}" is already ${amendment.status}`);
+    }
+
+    const previousSections = doc.sections.map((s) => ({ ...s }));
+    const nextSections =
+      input.decision === "accepted"
+        ? doc.sections.map((s) =>
+            s.id === amendment.sectionId ? { ...s, body: amendment.proposedBody } : s
+          )
+        : doc.sections;
+
+    const nextAmendments = doc.amendments.map((a) =>
+      a.id === input.amendmentId
+        ? {
+            ...a,
+            status: input.decision,
+            resolvedByUid: actor.member.uid,
+            resolvedByName: actor.member.displayName,
+            resolvedAt: nowIso(),
+          }
+        : a
+    );
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      sections: nextSections,
+      amendments: nextAmendments,
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      input.decision === "accepted" ? "redline_accepted" : "redline_rejected",
+      `${input.decision === "accepted" ? "Accepted" : "Rejected"} redline by ${amendment.authorName}`,
+      previousSections,
+      input.decision === "accepted"
+    );
+    return updated;
+  }
+
+  async addComment(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    body: string;
+    sectionId?: string;
+    visibility?: "internal" | "public";
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "document:comment");
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    const comment: DocumentComment = {
+      id: makeId("cmt"),
+      sectionId: input.sectionId,
+      authorUid: actor.member.uid,
+      authorName: actor.member.displayName,
+      authorRole: actor.role.name,
+      body: input.body,
+      visibility: input.visibility ?? "internal",
+      resolved: false,
+      createdAt: nowIso(),
+    };
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      comments: [...doc.comments, comment],
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      "comment",
+      `Added ${comment.visibility} note`,
+      doc.sections,
+      comment.visibility === "public"
+    );
+    return updated;
+  }
+
+  async resolveComment(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    commentId: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "document:comment");
+    const { doc } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      comments: doc.comments.map((c) => (c.id === input.commentId ? { ...c, resolved: true } : c)),
+      updatedAt: nowIso(),
+    };
+    await this.backend.saveDocument(input.tenantId, updated);
+    return updated;
+  }
+
+  async submitDocument(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    transitionId?: string;
+    note?: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "workflow:transition");
+    const { doc, workflow, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    const transition = input.transitionId
+      ? workflow.transitions.find(
+          (t) =>
+            t.id === input.transitionId &&
+            t.fromStageId === doc.currentStageId &&
+            (t.allowedRoles.includes(actor.role.id) ||
+              t.allowedRoles.includes("*") ||
+              hasPermission(actor.member, actor.role, "workflow:override"))
+        )
+      : this.pickAutoTransition(doc, workflow, "submit", actor.role.id) ||
+        workflow.transitions.find(
+          (t) =>
+            t.fromStageId === doc.currentStageId &&
+            (t.trigger === "submit" || t.trigger === "manual") &&
+            evaluateCondition(doc, t.condition) &&
+            (t.allowedRoles.includes(actor.role.id) ||
+              t.allowedRoles.includes("*") ||
+              hasPermission(actor.member, actor.role, "workflow:override"))
+        );
+
+    if (!transition) {
+      throw new Error(`No valid submit transition from "${stage.name}" for role "${actor.role.name}"`);
+    }
+
+    const targetStage = workflow.stages.find((s) => s.id === transition.toStageId);
+    if (!targetStage) {
+      throw new Error(`Target stage "${transition.toStageId}" not found`);
+    }
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      currentStageId: targetStage.id,
+      status: this.deriveStatusFromStage(targetStage),
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      targetStage,
+      actor,
+      "submit",
+      input.note || `${transition.label}: moved from ${stage.name} to ${targetStage.name}`,
+      doc.sections,
+      true
+    );
+    return updated;
+  }
+
+  async recordDecision(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    decision: "approved" | "rejected" | "changes_requested";
+    note: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    const { doc, workflow, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    if (input.decision === "approved") {
+      assertPermission(actor.member, actor.role, "workflow:approve");
+    } else {
+      assertPermission(actor.member, actor.role, "workflow:reject");
+    }
+
+    if (!canApproveAtStage(actor.member, actor.role, stage)) {
+      throw new Error(`Role "${actor.role.name}" cannot decide stage "${stage.name}"`);
+    }
+
+    const approval: ApprovalRecord = {
+      id: makeId("apr"),
+      stageId: stage.id,
+      actorUid: actor.member.uid,
+      actorName: actor.member.displayName,
+      actorRole: actor.role.name,
+      decision: input.decision,
+      note: input.note,
+      timestamp: nowIso(),
+    };
+
+    const nextApprovals = [...doc.approvals, approval];
+    let nextStage = stage;
+    let actionType: DocumentRevision["actionType"] =
+      input.decision === "approved" ? "approve" : "reject";
+    let summary = `${actor.member.displayName} (${actor.role.name}) ${input.decision} in ${stage.name}: ${input.note}`;
+
+    if (input.decision === "rejected" || input.decision === "changes_requested") {
+      const rejectTransition =
+        this.pickAutoTransition(doc, workflow, "reject", actor.role.id) ||
+        workflow.transitions.find(
+          (t) =>
+            t.fromStageId === stage.id &&
+            t.trigger === "reject" &&
+            evaluateCondition(doc, t.condition)
+        );
+      if (rejectTransition) {
+        const target = workflow.stages.find((s) => s.id === rejectTransition.toStageId);
+        if (target) {
+          nextStage = target;
+          summary = `${actor.member.displayName} disapproved in ${stage.name} (${input.note}) -> auto-routed to ${target.name}`;
+        }
+      }
+    } else {
+      const stageApprovalCount = nextApprovals.filter(
+        (a) => a.stageId === stage.id && a.decision === "approved"
+      ).length;
+      if (stageApprovalCount >= Math.max(1, stage.requiredApprovals)) {
+        const approveTransition =
+          this.pickAutoTransition(doc, workflow, "approve", actor.role.id) ||
+          workflow.transitions.find(
+            (t) =>
+              t.fromStageId === stage.id &&
+              t.trigger === "approve" &&
+              t.autoExecute &&
+              evaluateCondition(doc, t.condition)
+          );
+        if (approveTransition) {
+          const target = workflow.stages.find((s) => s.id === approveTransition.toStageId);
+          if (target) {
+            nextStage = target;
+            summary = `${actor.member.displayName} approved ${stage.name} -> auto-routed to ${target.name}`;
+          }
+        }
+      }
+    }
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      approvals: nextApprovals,
+      currentStageId: nextStage.id,
+      status: this.deriveStatusFromStage(nextStage),
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      nextStage,
+      actor,
+      actionType,
+      summary,
+      doc.sections,
+      true
+    );
+    return updated;
+  }
+
+  async openVoteSession(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    question: string;
+    publicVisible?: boolean;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "workflow:transition") &&
+      !hasPermission(actor.member, actor.role, "workflow:override")
+    ) {
+      assertPermission(actor.member, actor.role, "workflow:transition");
+    }
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    const members = await this.backend.listMembers(input.tenantId);
+
+    const eligibleCount = Math.max(
+      1,
+      members.filter(
+        (m) => stage.voterRoles.includes(m.roleId) || stage.voterRoles.includes("*")
+      ).length
+    );
+
+    const session: VoteSession = {
+      id: makeId("vote"),
+      stageId: stage.id,
+      stageName: stage.name,
+      question: input.question,
+      status: "open",
+      openedAt: nowIso(),
+      quorumPercent: stage.voteConfig?.quorumPercent ?? 50,
+      passThresholdPercent: stage.voteConfig?.passThresholdPercent ?? 50,
+      eligibleVoterCount: eligibleCount,
+      publicVisible: input.publicVisible ?? stage.voteConfig?.publicLiveTally ?? true,
+      ballots: [],
+    };
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      votes: [...doc.votes, session],
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      "vote_opened",
+      `Opened roll-call vote in ${stage.name}: "${input.question}"`,
+      doc.sections,
+      session.publicVisible
+    );
+
+    if (doc.publicRelease.published) {
+      await this.syncPublicReleaseSnapshots(input.tenantId, updated, stage);
+    }
+    return updated;
+  }
+
+  async castVote(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    voteSessionId: string;
+    choice: "yea" | "nay" | "abstain";
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    if (!canVoteAtStage(actor.member, actor.role, stage)) {
+      assertPermission(actor.member, actor.role, "workflow:vote");
+      throw new Error(`Role "${actor.role.name}" cannot vote in stage "${stage.name}"`);
+    }
+
+    const session = doc.votes.find((v) => v.id === input.voteSessionId);
+    if (!session) {
+      throw new Error(`Vote session "${input.voteSessionId}" not found`);
+    }
+    if (session.status !== "open") {
+      throw new Error(`Vote session "${input.voteSessionId}" is already ${session.status}`);
+    }
+
+    const ballot: VoteBallot = {
+      voterUid: actor.member.uid,
+      voterName: actor.member.displayName,
+      voterTitle: actor.member.title,
+      choice: input.choice,
+      castAt: nowIso(),
+    };
+
+    const nextBallots = [
+      ...session.ballots.filter((b) => b.voterUid !== actor.member.uid),
+      ballot,
+    ];
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      votes: doc.votes.map((v) =>
+        v.id === input.voteSessionId ? { ...v, ballots: nextBallots } : v
+      ),
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      "vote_cast",
+      `${actor.member.displayName} voted ${input.choice.toUpperCase()} on "${session.question}"`,
+      doc.sections,
+      session.publicVisible
+    );
+
+    if (doc.publicRelease.published) {
+      await this.syncPublicReleaseSnapshots(input.tenantId, updated, stage);
+    }
+    return updated;
+  }
+
+  async closeVoteSession(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    voteSessionId: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "workflow:transition") &&
+      !hasPermission(actor.member, actor.role, "workflow:override")
+    ) {
+      assertPermission(actor.member, actor.role, "workflow:transition");
+    }
+
+    const { doc, workflow, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    const session = doc.votes.find((v) => v.id === input.voteSessionId);
+    if (!session) {
+      throw new Error(`Vote session "${input.voteSessionId}" not found`);
+    }
+
+    const yea = session.ballots.filter((b) => b.choice === "yea").length;
+    const nay = session.ballots.filter((b) => b.choice === "nay").length;
+    const totalCast = session.ballots.length;
+    const quorumMet = (totalCast / Math.max(1, session.eligibleVoterCount)) * 100 >= session.quorumPercent;
+    const decisiveVotes = yea + nay;
+    const yeaPct = decisiveVotes > 0 ? (yea / decisiveVotes) * 100 : 0;
+    const passed = quorumMet && yeaPct > session.passThresholdPercent;
+
+    const trigger: WorkflowTransition["trigger"] = passed ? "vote_pass" : "vote_fail";
+    const autoTransition = workflow.transitions.find(
+      (t) =>
+        t.fromStageId === stage.id &&
+        t.trigger === trigger &&
+        t.autoExecute &&
+        evaluateCondition(doc, t.condition)
+    );
+
+    const nextStage = autoTransition
+      ? workflow.stages.find((s) => s.id === autoTransition.toStageId) ?? stage
+      : stage;
+
+    const closedStatus: VoteSession["status"] = passed ? "passed" : "failed";
+    const updatedVotes = doc.votes.map((v) =>
+      v.id === input.voteSessionId
+        ? { ...v, status: closedStatus, closedAt: nowIso() }
+        : v
+    );
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      votes: updatedVotes,
+      currentStageId: nextStage.id,
+      status: this.deriveStatusFromStage(nextStage),
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      nextStage,
+      actor,
+      "vote_closed",
+      `Vote ${closedStatus.toUpperCase()} (${yea} Yea / ${nay} Nay) -> moved to ${nextStage.name}`,
+      doc.sections,
+      session.publicVisible
+    );
+
+    if (doc.publicRelease.published) {
+      await this.syncPublicReleaseSnapshots(input.tenantId, updated, nextStage);
+    }
+    return updated;
+  }
+
+  async clerkOverrideStage(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    targetStageId: string;
+    reason: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "workflow:override");
+    const { doc, workflow, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    const targetStage = workflow.stages.find((s) => s.id === input.targetStageId);
+    if (!targetStage) {
+      throw new Error(`Target stage "${input.targetStageId}" not found`);
+    }
+
+    const updated: WorkflowDocument = {
+      ...doc,
+      currentStageId: targetStage.id,
+      status: this.deriveStatusFromStage(targetStage),
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      targetStage,
+      actor,
+      "clerk_override",
+      `Clerk override from "${stage.name}" to "${targetStage.name}": ${input.reason}`,
+      doc.sections,
+      true
+    );
+    return updated;
+  }
+
+  async restoreRevision(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    versionNumber: number;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "workflow:override");
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    const revisions = await this.backend.listRevisions(input.tenantId, input.documentId);
+    const target = revisions.find((r) => r.versionNumber === input.versionNumber);
+    if (!target) {
+      throw new Error(`Revision v${input.versionNumber} not found`);
+    }
+
+    const previousSections = doc.sections.map((s) => ({ ...s }));
+    const updated: WorkflowDocument = {
+      ...doc,
+      title: target.snapshot.title,
+      subtitle: target.snapshot.subtitle,
+      sections: target.snapshot.sections.map((s) => ({ ...s })),
+      metadata: { ...target.snapshot.metadata },
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updated);
+    await this.recordRevision(
+      input.tenantId,
+      updated,
+      stage,
+      actor,
+      "restore",
+      `Restored document state from v${input.versionNumber}`,
+      previousSections,
+      true
+    );
+    return updated;
+  }
+
+  private async buildPublicReleaseObject(
+    tenantId: string,
+    doc: WorkflowDocument,
+    stage: WorkflowStage,
+    actor: ActorResolution,
+    githubMirrorUrl?: string
+  ): Promise<PublicRelease> {
+    const revisions = await this.backend.listRevisions(tenantId, doc.id);
+    const publicHistory = revisions
+      .filter((r) => r.publicVisible)
+      .sort((a, b) => a.versionNumber - b.versionNumber)
+      .map((r) => ({
+        versionNumber: r.versionNumber,
+        stageName: r.stageName,
+        actionType: r.actionType,
+        summary: r.summary,
+        actorName: r.actorName,
+        actorRole: r.actorRole,
+        timestamp: r.timestamp,
+      }));
+
+    const visibleVotes = doc.votes.filter((v) => v.publicVisible);
+    const activeVote = visibleVotes.find((v) => v.status === "open");
+    const closedVotes = visibleVotes.filter((v) => v.status !== "open");
+
+    return {
+      documentId: doc.id,
+      tenantId,
+      identifier: doc.identifier,
+      title: doc.title,
+      subtitle: doc.subtitle,
+      documentType: doc.documentType,
+      published: true,
+      publishedVersion: doc.versionNumber,
+      publishedAt: nowIso(),
+      publishedByUid: actor.member.uid,
+      publishedByName: actor.member.displayName,
+      stageName: stage.name,
+      statusLabel: doc.status === "completed" ? "Enacted / Complete" : stage.name,
+      cleanSections: doc.sections.map((s) => ({ ...s })),
+      metadata: { ...doc.metadata },
+      publicHistory,
+      activeVote,
+      closedVotes,
+      githubMirrorUrl,
+    };
+  }
+
+  private async syncPublicReleaseSnapshots(
+    tenantId: string,
+    doc: WorkflowDocument,
+    stage: WorkflowStage
+  ): Promise<void> {
+    const existing = await this.backend.getPublicRelease(tenantId, doc.id);
+    if (!existing || !existing.published) return;
+    const revisions = await this.backend.listRevisions(tenantId, doc.id);
+    const publicHistory = revisions
+      .filter((r) => r.publicVisible)
+      .sort((a, b) => a.versionNumber - b.versionNumber)
+      .map((r) => ({
+        versionNumber: r.versionNumber,
+        stageName: r.stageName,
+        actionType: r.actionType,
+        summary: r.summary,
+        actorName: r.actorName,
+        actorRole: r.actorRole,
+        timestamp: r.timestamp,
+      }));
+    const visibleVotes = doc.votes.filter((v) => v.publicVisible);
+    const updatedRelease: PublicRelease = {
+      ...existing,
+      stageName: stage.name,
+      statusLabel: doc.status === "completed" ? "Enacted / Complete" : stage.name,
+      publicHistory,
+      activeVote: visibleVotes.find((v) => v.status === "open"),
+      closedVotes: visibleVotes.filter((v) => v.status !== "open"),
+    };
+    await this.backend.savePublicRelease(tenantId, updatedRelease);
+  }
+
+  async publishCleanDocument(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    mirrorToGitHub?: boolean;
+  }): Promise<{ document: WorkflowDocument; release: PublicRelease }> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "public:publish");
+    const tenant = await this.backend.getTenant(input.tenantId);
+    if (!tenant) throw new Error(`Tenant "${input.tenantId}" not found`);
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    const updatedDoc: WorkflowDocument = {
+      ...doc,
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+      publicRelease: {
+        published: true,
+        publishedVersion: doc.versionNumber + 1,
+        publishedAt: nowIso(),
+        publishedByUid: actor.member.uid,
+        publishedByName: actor.member.displayName,
+      },
+    };
+
+    await this.backend.saveDocument(input.tenantId, updatedDoc);
+    await this.recordRevision(
+      input.tenantId,
+      updatedDoc,
+      stage,
+      actor,
+      "publish",
+      `Published clean bill v${updatedDoc.versionNumber} to Public Portal`,
+      doc.sections,
+      true
+    );
+
+    let release = await this.buildPublicReleaseObject(input.tenantId, updatedDoc, stage, actor);
+
+    if (input.mirrorToGitHub && this.publicMirror) {
+      const mirrored = await this.publicMirror.publishCleanRelease(tenant, release);
+      if (mirrored.url) {
+        release = { ...release, githubMirrorUrl: mirrored.url };
+        updatedDoc.publicRelease.githubMirrorUrl = mirrored.url;
+        await this.backend.saveDocument(input.tenantId, updatedDoc);
+      }
+    }
+
+    await this.backend.savePublicRelease(input.tenantId, release);
+    return { document: updatedDoc, release };
+  }
+
+  async unpublishDocument(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "public:unpublish");
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+
+    const updatedDoc: WorkflowDocument = {
+      ...doc,
+      versionNumber: doc.versionNumber + 1,
+      updatedAt: nowIso(),
+      publicRelease: { published: false },
+    };
+
+    await this.backend.saveDocument(input.tenantId, updatedDoc);
+    await this.backend.deletePublicRelease(input.tenantId, doc.id);
+    await this.recordRevision(
+      input.tenantId,
+      updatedDoc,
+      stage,
+      actor,
+      "unpublish",
+      `Removed ${doc.identifier} from Public Portal`,
+      doc.sections,
+      false
+    );
+    return updatedDoc;
+  }
+
+  async getPublicPortalData(tenantId: string): Promise<PublicPortalData> {
+    const tenant = await this.backend.getTenant(tenantId);
+    if (!tenant) {
+      throw new Error(`Tenant "${tenantId}" not found`);
+    }
+    if (!tenant.publicPortalEnabled) {
+      return {
+        tenant: {
+          id: tenant.id,
+          name: tenant.name,
+          slug: tenant.slug,
+          domain: tenant.domain,
+          publicPortalEnabled: false,
+          publicPortalTitle: tenant.publicPortalTitle,
+          publicPortalDescription: tenant.publicPortalDescription,
+        },
+        releases: [],
+      };
+    }
+    const releases = await this.backend.listPublicReleases(tenantId);
+    return {
+      tenant: {
+        id: tenant.id,
+        name: tenant.name,
+        slug: tenant.slug,
+        domain: tenant.domain,
+        publicPortalEnabled: tenant.publicPortalEnabled,
+        publicPortalTitle: tenant.publicPortalTitle,
+        publicPortalDescription: tenant.publicPortalDescription,
+      },
+      releases: releases
+        .filter((r) => r.published)
+        .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt)),
+    };
+  }
+
+  async saveWorkflow(input: {
+    tenantId: string;
+    actorUid: string;
+    workflow: WorkflowDefinition;
+  }): Promise<WorkflowDefinition> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (input.workflow.isTemplate) {
+      assertPermission(actor.member, actor.role, "template:manage");
+    } else {
+      assertPermission(actor.member, actor.role, "workflow:design");
+    }
+    const saved: WorkflowDefinition = {
+      ...input.workflow,
+      updatedAt: nowIso(),
+    };
+    await this.backend.saveWorkflow(input.tenantId, saved);
+    return saved;
+  }
+
+  async deleteWorkflow(input: {
+    tenantId: string;
+    actorUid: string;
+    workflowId: string;
+  }): Promise<void> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "workflow:design");
+    await this.backend.deleteWorkflow(input.tenantId, input.workflowId);
+  }
+
+  async saveDocumentTemplate(input: {
+    tenantId: string;
+    actorUid: string;
+    template: DocumentTemplate;
+  }): Promise<DocumentTemplate> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "template:manage");
+    const saved: DocumentTemplate = {
+      ...input.template,
+      updatedAt: nowIso(),
+    };
+    await this.backend.saveTemplate(input.tenantId, saved);
+    return saved;
+  }
+
+  async deleteDocumentTemplate(input: {
+    tenantId: string;
+    actorUid: string;
+    templateId: string;
+  }): Promise<void> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "template:manage");
+    await this.backend.deleteTemplate(input.tenantId, input.templateId);
+  }
+
+  async saveRole(input: {
+    tenantId: string;
+    actorUid: string;
+    role: RoleDefinition;
+  }): Promise<RoleDefinition> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "users:manage");
+    await this.backend.saveRole(input.tenantId, input.role);
+    return input.role;
+  }
+
+  async upsertMember(input: {
+    tenantId: string;
+    actorUid: string;
+    member: Omit<TenantMember, "joinedAt"> & { joinedAt?: string };
+  }): Promise<TenantMember> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "users:manage");
+    const saved: TenantMember = {
+      ...input.member,
+      joinedAt: input.member.joinedAt || nowIso(),
+    };
+    await this.backend.saveMember(input.tenantId, saved);
+    return saved;
+  }
+
+  async updateMemberPermissions(input: {
+    tenantId: string;
+    actorUid: string;
+    targetUid: string;
+    roleId?: string;
+    grant?: Permission[];
+    revoke?: Permission[];
+  }): Promise<TenantMember> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "users:manage");
+    const target = await this.backend.getMember(input.tenantId, input.targetUid);
+    if (!target) {
+      throw new Error(`Member "${input.targetUid}" not found`);
+    }
+    const updated: TenantMember = {
+      ...target,
+      roleId: input.roleId ?? target.roleId,
+      permissionOverrides: {
+        grant: input.grant ?? target.permissionOverrides?.grant ?? [],
+        revoke: input.revoke ?? target.permissionOverrides?.revoke ?? [],
+      },
+    };
+    await this.backend.saveMember(input.tenantId, updated);
+    return updated;
+  }
+
+  async updateTenantSettings(input: {
+    tenantId: string;
+    actorUid: string;
+    patch: Partial<Pick<Tenant, "name" | "publicPortalEnabled" | "publicPortalTitle" | "publicPortalDescription" | "githubMirror">>;
+  }): Promise<Tenant> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "tenant:manage");
+    const tenant = await this.backend.getTenant(input.tenantId);
+    if (!tenant) throw new Error(`Tenant "${input.tenantId}" not found`);
+    const updated: Tenant = {
+      ...tenant,
+      ...input.patch,
+      updatedAt: nowIso(),
+    };
+    await this.backend.saveTenant(updated);
+    return updated;
+  }
+
+  getRecommendedUiProfile(actor: ActorResolution): UiProfile {
+    return actor.role.uiProfile;
+  }
+}

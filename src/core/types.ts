@@ -1,0 +1,375 @@
+import { z } from "zod";
+
+export const PermissionValues = [
+  "document:create",
+  "document:read",
+  "document:edit",
+  "document:redline",
+  "document:comment",
+  "document:export",
+  "workflow:design",
+  "workflow:transition",
+  "workflow:approve",
+  "workflow:reject",
+  "workflow:override",
+  "workflow:vote",
+  "public:publish",
+  "public:unpublish",
+  "template:manage",
+  "users:manage",
+  "tenant:manage",
+] as const;
+
+export type Permission = (typeof PermissionValues)[number];
+
+export type UiProfile = "admin" | "counsel" | "legislator" | "basic" | "public";
+
+export type TenantDomain = "government" | "corporate" | "household" | "custom";
+
+export interface Tenant {
+  id: string;
+  name: string;
+  slug: string;
+  domain: TenantDomain;
+  publicPortalEnabled: boolean;
+  publicPortalTitle: string;
+  publicPortalDescription: string;
+  createdAt: string;
+  updatedAt: string;
+  ownerUid: string;
+  githubMirror?: {
+    enabled: boolean;
+    owner: string;
+    repo: string;
+    branch: string;
+    basePath?: string;
+  };
+}
+
+export interface RoleDefinition {
+  id: string;
+  name: string;
+  description: string;
+  uiProfile: UiProfile;
+  permissions: Permission[];
+  isSystem?: boolean;
+}
+
+export interface TenantMember {
+  uid: string;
+  email: string;
+  displayName: string;
+  title?: string;
+  roleId: string;
+  permissionOverrides?: {
+    grant: Permission[];
+    revoke: Permission[];
+  };
+  isSimulatedPersona?: boolean;
+  joinedAt: string;
+}
+
+export interface TransitionCondition {
+  field: string;
+  operator: "eq" | "neq" | "gt" | "lt" | "contains" | "truthy";
+  value?: unknown;
+}
+
+export interface WorkflowStage {
+  id: string;
+  name: string;
+  description: string;
+  order: number;
+  kind: "draft" | "review" | "approval" | "vote" | "publish" | "terminal";
+  editableByRoles: string[];
+  redlineByRoles: string[];
+  approverRoles: string[];
+  voterRoles: string[];
+  requiredApprovals: number;
+  voteConfig?: {
+    quorumPercent: number;
+    passThresholdPercent: number;
+    allowAbstain: boolean;
+    publicLiveTally: boolean;
+  };
+}
+
+export interface WorkflowTransition {
+  id: string;
+  label: string;
+  fromStageId: string;
+  toStageId: string;
+  trigger: "submit" | "approve" | "reject" | "vote_pass" | "vote_fail" | "manual" | "clerk_override";
+  allowedRoles: string[];
+  autoExecute: boolean;
+  condition?: TransitionCondition;
+}
+
+export interface WorkflowDefinition {
+  id: string;
+  name: string;
+  description: string;
+  domain: TenantDomain;
+  version: number;
+  isTemplate: boolean;
+  stages: WorkflowStage[];
+  transitions: WorkflowTransition[];
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DocumentSection {
+  id: string;
+  heading: string;
+  body: string;
+  order: number;
+}
+
+export interface ProposedAmendment {
+  id: string;
+  sectionId: string;
+  authorUid: string;
+  authorName: string;
+  authorRole: string;
+  rationale: string;
+  originalBody: string;
+  proposedBody: string;
+  status: "pending" | "accepted" | "rejected";
+  createdAt: string;
+  resolvedByUid?: string;
+  resolvedByName?: string;
+  resolvedAt?: string;
+}
+
+export interface DocumentComment {
+  id: string;
+  sectionId?: string;
+  authorUid: string;
+  authorName: string;
+  authorRole: string;
+  body: string;
+  visibility: "internal" | "public";
+  resolved: boolean;
+  createdAt: string;
+}
+
+export interface ApprovalRecord {
+  id: string;
+  stageId: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: string;
+  decision: "approved" | "rejected" | "changes_requested";
+  note: string;
+  timestamp: string;
+}
+
+export interface VoteBallot {
+  voterUid: string;
+  voterName: string;
+  voterTitle?: string;
+  choice: "yea" | "nay" | "abstain";
+  castAt: string;
+}
+
+export interface VoteSession {
+  id: string;
+  stageId: string;
+  stageName: string;
+  question: string;
+  status: "open" | "passed" | "failed" | "closed";
+  openedAt: string;
+  closedAt?: string;
+  quorumPercent: number;
+  passThresholdPercent: number;
+  eligibleVoterCount: number;
+  publicVisible: boolean;
+  ballots: VoteBallot[];
+}
+
+export interface DiffChunk {
+  op: "equal" | "add" | "remove";
+  text: string;
+}
+
+export interface SectionDiff {
+  sectionId: string;
+  heading: string;
+  status: "unchanged" | "modified" | "added" | "removed";
+  chunks: DiffChunk[];
+}
+
+export interface DocumentRevision {
+  id: string;
+  documentId: string;
+  versionNumber: number;
+  stageId: string;
+  stageName: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: string;
+  actionType:
+    | "create"
+    | "edit"
+    | "redline_proposed"
+    | "redline_accepted"
+    | "redline_rejected"
+    | "comment"
+    | "submit"
+    | "approve"
+    | "reject"
+    | "transition"
+    | "vote_opened"
+    | "vote_cast"
+    | "vote_closed"
+    | "clerk_override"
+    | "restore"
+    | "publish"
+    | "unpublish";
+  summary: string;
+  publicVisible: boolean;
+  timestamp: string;
+  snapshot: {
+    title: string;
+    subtitle?: string;
+    sections: DocumentSection[];
+    metadata: Record<string, unknown>;
+  };
+  diffs: SectionDiff[];
+}
+
+export interface PublicRelease {
+  documentId: string;
+  tenantId: string;
+  identifier: string;
+  title: string;
+  subtitle?: string;
+  documentType: string;
+  published: boolean;
+  publishedVersion: number;
+  publishedAt: string;
+  publishedByUid: string;
+  publishedByName: string;
+  stageName: string;
+  statusLabel: string;
+  cleanSections: DocumentSection[];
+  metadata: Record<string, unknown>;
+  publicHistory: Array<{
+    versionNumber: number;
+    stageName: string;
+    actionType: DocumentRevision["actionType"];
+    summary: string;
+    actorName: string;
+    actorRole: string;
+    timestamp: string;
+  }>;
+  activeVote?: VoteSession;
+  closedVotes: VoteSession[];
+  githubMirrorUrl?: string;
+}
+
+export interface WorkflowDocument {
+  id: string;
+  tenantId: string;
+  identifier: string;
+  title: string;
+  subtitle?: string;
+  documentType: string;
+  templateId?: string;
+  workflowId: string;
+  currentStageId: string;
+  status: "active" | "completed" | "rejected" | "archived";
+  versionNumber: number;
+  sections: DocumentSection[];
+  metadata: Record<string, unknown>;
+  amendments: ProposedAmendment[];
+  comments: DocumentComment[];
+  approvals: ApprovalRecord[];
+  votes: VoteSession[];
+  publicRelease: {
+    published: boolean;
+    publishedVersion?: number;
+    publishedAt?: string;
+    publishedByUid?: string;
+    publishedByName?: string;
+    githubMirrorUrl?: string;
+  };
+  createdByUid: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TemplateField {
+  key: string;
+  label: string;
+  type: "text" | "number" | "boolean" | "select";
+  options?: string[];
+  required?: boolean;
+  defaultValue?: string | number | boolean;
+}
+
+export interface DocumentTemplate {
+  id: string;
+  name: string;
+  description: string;
+  domain: TenantDomain;
+  documentType: string;
+  defaultWorkflowId: string;
+  identifierPrefix: string;
+  fields: TemplateField[];
+  defaultSections: DocumentSection[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TenantWorkspaceState {
+  tenant: Tenant;
+  roles: RoleDefinition[];
+  members: TenantMember[];
+  workflows: WorkflowDefinition[];
+  templates: DocumentTemplate[];
+  documents: WorkflowDocument[];
+  revisionsByDocument: Record<string, DocumentRevision[]>;
+  publicReleases: PublicRelease[];
+}
+
+export interface PublicPortalData {
+  tenant: Pick<
+    Tenant,
+    "id" | "name" | "slug" | "domain" | "publicPortalEnabled" | "publicPortalTitle" | "publicPortalDescription"
+  >;
+  releases: PublicRelease[];
+}
+
+export type ExportFormat = "pdf" | "docx" | "md" | "txt" | "html" | "json";
+
+export interface ExportOptions {
+  mode: "clean" | "redlined";
+  includeHistory: boolean;
+  includeVotes: boolean;
+  includeMetadata: boolean;
+}
+
+export interface ExportResult {
+  filename: string;
+  mimeType: string;
+  bytes: Uint8Array;
+  text?: string;
+}
+
+export const PermissionSchema = z.enum(PermissionValues);
+
+export const DocumentSectionSchema = z.object({
+  id: z.string().min(1),
+  heading: z.string().min(1),
+  body: z.string(),
+  order: z.number().int().nonnegative(),
+});
+
+export const ActorContextSchema = z.object({
+  uid: z.string().min(1),
+  email: z.string().email().optional(),
+  displayName: z.string().min(1).optional(),
+});

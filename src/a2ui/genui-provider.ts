@@ -1,0 +1,208 @@
+import type { ProcessableMessage } from "@a2ui/web_core";
+import type {
+  RoleDefinition,
+  TenantMember,
+  WorkflowDefinition,
+  WorkflowDocument,
+} from "../core/types";
+import { OPEN_WORKFLOW_CATALOG_ID } from "./catalog";
+import { buildRoleAdaptiveSurfaceMessages } from "./surface-composer";
+
+export interface GenUIContext {
+  document: WorkflowDocument;
+  workflow: WorkflowDefinition;
+  member: TenantMember;
+  role: RoleDefinition;
+}
+
+export interface GenUIResponse {
+  summary: string;
+  messages: ProcessableMessage[];
+  suggestedDraft?: {
+    sectionHeading: string;
+    body: string;
+  };
+}
+
+export interface GenUIProvider {
+  generateSurface(prompt: string, context: GenUIContext): Promise<GenUIResponse>;
+}
+
+export class LocalRuleGenUIProvider implements GenUIProvider {
+  async generateSurface(prompt: string, context: GenUIContext): Promise<GenUIResponse> {
+    const q = prompt.trim().toLowerCase();
+    const surfaceId = `genui-prompt-${context.document.id}`;
+
+    if (q.includes("amend") || q.includes("draft") || q.includes("redline") || q.includes("clause")) {
+      const targetSection = context.document.sections[0];
+      const suggestedText = targetSection
+        ? `${targetSection.body}\n\nProvided further, that all electronic records generated under this section shall maintain an immutable audit trail and remain publicly accessible upon clerk certification.`
+        : "Section 1. All records generated under this measure shall preserve an immutable audit history.";
+
+      return {
+        summary: `Prepared an A2UI amendment workbench and draft legislative clause for ${context.document.identifier}.`,
+        suggestedDraft: {
+          sectionHeading: targetSection?.heading || "New Section",
+          body: suggestedText,
+        },
+        messages: [
+          {
+            version: "1.0",
+            createSurface: { surfaceId, catalogId: OPEN_WORKFLOW_CATALOG_ID },
+          },
+          {
+            version: "1.0",
+            updateComponents: {
+              surfaceId,
+              components: [
+                { id: "root", component: "Column", gap: 10, children: ["hdr", "desc", "redline"] },
+                { id: "hdr", component: "Text", text: "GenUI Amendment Assistant", variant: "h2" },
+                {
+                  id: "desc",
+                  component: "Text",
+                  text: "Review the proposed audit-trail clause below or submit a direct redline to the active section.",
+                  variant: "body",
+                },
+                {
+                  id: "redline",
+                  component: "RedlineComposerCard",
+                  documentId: context.document.id,
+                  pendingCount: context.document.amendments.filter((a) => a.status === "pending").length,
+                  canPropose: true,
+                  canResolve: context.role.uiProfile === "admin",
+                  sections: context.document.sections.map((s) => ({
+                    id: s.id,
+                    heading: s.heading,
+                    body: s.body,
+                  })),
+                  pendingAmendments: context.document.amendments
+                    .filter((a) => a.status === "pending")
+                    .map((a) => ({
+                      id: a.id,
+                      sectionId: a.sectionId,
+                      authorName: a.authorName,
+                      rationale: a.rationale,
+                    })),
+                },
+              ] as never,
+            },
+          },
+        ],
+      };
+    }
+
+    if (q.includes("export") || q.includes("pdf") || q.includes("word") || q.includes("docx")) {
+      return {
+        summary: `Generated direct export controls for ${context.document.identifier}.`,
+        messages: [
+          {
+            version: "1.0",
+            createSurface: { surfaceId, catalogId: OPEN_WORKFLOW_CATALOG_ID },
+          },
+          {
+            version: "1.0",
+            updateComponents: {
+              surfaceId,
+              components: [
+                { id: "root", component: "Column", gap: 10, children: ["hdr", "exp"] },
+                { id: "hdr", component: "Text", text: "GenUI Export Bar", variant: "h2" },
+                {
+                  id: "exp",
+                  component: "ExportPanelCard",
+                  documentId: context.document.id,
+                  allowRedlined: context.role.uiProfile !== "public",
+                },
+              ] as never,
+            },
+          },
+        ],
+      };
+    }
+
+    if (q.includes("checklist") || q.includes("next") || q.includes("help") || q.includes("what")) {
+      const stage = context.workflow.stages.find((s) => s.id === context.document.currentStageId);
+      return {
+        summary: `Generated guided next steps for ${context.member.displayName} at stage "${stage?.name ?? context.document.currentStageId}".`,
+        messages: [
+          {
+            version: "1.0",
+            createSurface: { surfaceId, catalogId: OPEN_WORKFLOW_CATALOG_ID },
+          },
+          {
+            version: "1.0",
+            updateComponents: {
+              surfaceId,
+              components: [
+                {
+                  id: "root",
+                  component: "GuidedChecklistCard",
+                  title: `Guided Actions for ${context.role.name}`,
+                  subtitle: `Current stage: ${stage?.name ?? context.document.currentStageId}`,
+                  items: [
+                    {
+                      id: "step-1",
+                      label: "Inspect active stage requirements and approvals",
+                      done: context.document.approvals.some((a) => a.stageId === context.document.currentStageId),
+                    },
+                    {
+                      id: "step-2",
+                      label: "Resolve pending counsel redlines",
+                      done: context.document.amendments.every((a) => a.status !== "pending"),
+                    },
+                    {
+                      id: "step-3",
+                      label: "Export clean PDF briefing",
+                      done: false,
+                      actionName: "export_document",
+                      actionContext: { documentId: context.document.id, format: "pdf", mode: "clean" },
+                    },
+                  ],
+                },
+              ] as never,
+            },
+          },
+        ],
+      };
+    }
+
+    return {
+      summary: `Generated adaptive A2UI controls for ${context.document.identifier} (${context.role.name}).`,
+      messages: buildRoleAdaptiveSurfaceMessages({
+        surfaceId,
+        document: context.document,
+        workflow: context.workflow,
+        member: context.member,
+        role: context.role,
+      }),
+    };
+  }
+}
+
+export class RemoteGenUIProvider implements GenUIProvider {
+  private readonly endpoint: string;
+  private readonly fallback = new LocalRuleGenUIProvider();
+
+  constructor(endpoint: string) {
+    this.endpoint = endpoint;
+  }
+
+  async generateSurface(prompt: string, context: GenUIContext): Promise<GenUIResponse> {
+    try {
+      const response = await fetch(this.endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, context }),
+      });
+      if (!response.ok) {
+        return this.fallback.generateSurface(prompt, context);
+      }
+      const data = (await response.json()) as GenUIResponse;
+      if (!data || !Array.isArray(data.messages) || data.messages.length === 0) {
+        return this.fallback.generateSurface(prompt, context);
+      }
+      return data;
+    } catch {
+      return this.fallback.generateSurface(prompt, context);
+    }
+  }
+}

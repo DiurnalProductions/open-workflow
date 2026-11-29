@@ -1,0 +1,103 @@
+{
+  "name": "@diurnalproductions/open-workflow",
+  "version": "0.1.0",
+  "description": "Open-source GenUI & A2UI document generation and workflow engine for Firebase backends",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DiurnalProductions/open-workflow.git"
+  },
+  "homepage": "https://diurnalproductions.com/open-workflow",
+  "keywords": [
+    "a2ui",
+    "genui",
+    "workflow",
+    "documents",
+    "firebase",
+    "firestore",
+    "legislative",
+    "rbac",
+    "typescript",
+    "react"
+  ],
+  "files": [
+    "dist",
+    "firestore.rules",
+    "LICENSE",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "import": "./dist/react/index.js",
+      "require": "./dist/react/index.cjs"
+    },
+    "./firebase": {
+      "types": "./dist/adapters/firebase.d.ts",
+      "import": "./dist/adapters/firebase.js",
+      "require": "./dist/adapters/firebase.cjs"
+    },
+    "./github": {
+      "types": "./dist/adapters/github.d.ts",
+      "import": "./dist/adapters/github.js",
+      "require": "./dist/adapters/github.cjs"
+    },
+    "./presets": {
+      "types": "./dist/presets/index.d.ts",
+      "import": "./dist/presets/index.js",
+      "require": "./dist/presets/index.cjs"
+    }
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsup",
+    "prepare": "npm run build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@a2ui/react": "^0.16.1",
+    "@a2ui/web_core": "^0.16.1",
+    "docx": "^9.5.0",
+    "pdf-lib": "^1.17.1",
+    "zod": "^3.25.23"
+  },
+  "peerDependencies": {
+    "firebase": ">=10.0.0",
+    "firebase-admin": ">=12.0.0",
+    "react": "^18.0.0 || ^19.0.0",
+    "react-dom": "^18.0.0 || ^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "firebase": {
+      "optional": true
+    },
+    "firebase-admin": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^5.1.4",
+    "firebase": "^11.6.1",
+    "firebase-admin": "^13.10.0",
+    "jsdom": "^28.1.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.0",
+    "vitest": "^4.0.18"
+  }
+}
