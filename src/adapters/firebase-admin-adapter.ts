@@ -11,7 +11,7 @@ import type {
   WorkflowDocument,
 } from "../core/types";
 import { getTenantCollectionPaths, type FirebaseAdapterOptions } from "./firebase-client-adapter";
-import type { WorkflowBackendAdapter } from "./types";
+import type { ArtifactStorageAdapter, WorkflowBackendAdapter } from "./types";
 
 function stripUndefined<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -221,5 +221,67 @@ export class FirebaseAdminWorkflowAdapter implements WorkflowBackendAdapter {
 
   async deletePlugin(tenantId: string, pluginId: string): Promise<void> {
     await this.db.collection(this.paths(tenantId).plugins).doc(pluginId).delete();
+  }
+}
+
+export interface FirebaseStorageFileLike {
+  save(
+    data: Buffer | Uint8Array,
+    options?: { contentType?: string; metadata?: Record<string, unknown> }
+  ): Promise<void>;
+  download(): Promise<[Buffer]>;
+  delete(options?: { ignoreNotFound?: boolean }): Promise<unknown>;
+  exists(): Promise<[boolean]>;
+}
+
+export interface FirebaseStorageBucketLike {
+  name: string;
+  file(path: string): FirebaseStorageFileLike;
+}
+
+export class FirebaseAdminArtifactStorageAdapter implements ArtifactStorageAdapter {
+  private readonly bucket: FirebaseStorageBucketLike;
+  private readonly prefix: string;
+
+  constructor(bucket: FirebaseStorageBucketLike, options?: { prefix?: string }) {
+    this.bucket = bucket;
+    this.prefix = (options?.prefix || "open-workflow-artifacts").replace(/^\/+|\/+$/g, "");
+  }
+
+  async putBlob(input: {
+    tenantId: string;
+    documentId: string;
+    artifactId: string;
+    filename: string;
+    mimeType: string;
+    bytes: Uint8Array;
+  }): Promise<{ storageKey: string; downloadUrl?: string }> {
+    const safeName = input.filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const storageKey = `${this.prefix}/${input.tenantId}/${input.documentId}/${input.artifactId}/${safeName}`;
+    const file = this.bucket.file(storageKey);
+    await file.save(Buffer.from(input.bytes), {
+      contentType: input.mimeType,
+      metadata: {
+        metadata: {
+          tenantId: input.tenantId,
+          documentId: input.documentId,
+          artifactId: input.artifactId,
+        },
+      },
+    });
+    return { storageKey };
+  }
+
+  async getBlob(storageKey: string): Promise<{ bytes: Uint8Array; mimeType?: string } | null> {
+    const file = this.bucket.file(storageKey);
+    const [exists] = await file.exists();
+    if (!exists) return null;
+    const [buf] = await file.download();
+    return { bytes: new Uint8Array(buf) };
+  }
+
+  async deleteBlob(storageKey: string): Promise<void> {
+    const file = this.bucket.file(storageKey);
+    await file.delete({ ignoreNotFound: true });
   }
 }

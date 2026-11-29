@@ -1,4 +1,5 @@
 export * from "./core/types";
+export * from "./core/artifacts";
 export * from "./core/permissions";
 export * from "./core/diff";
 export * from "./core/audit-ledger";
@@ -15,8 +16,16 @@ export {
   summarizeRevisionDiffPlainEnglish,
   summarizeAmendmentConflictsPlainEnglish,
 } from "./a2ui/workflow-generator";
-export type { WorkflowBackendAdapter, PublicMirrorAdapter } from "./adapters/types";
-export { InMemoryWorkflowAdapter } from "./adapters/memory-adapter";
+export type {
+  WorkflowBackendAdapter,
+  PublicMirrorAdapter,
+  ArtifactStorageAdapter,
+  FulfillmentAdapter,
+} from "./adapters/types";
+export {
+  InMemoryWorkflowAdapter,
+  InMemoryArtifactStorageAdapter,
+} from "./adapters/memory-adapter";
 export {
   OPEN_WORKFLOW_CATALOG_ID,
   OPEN_WORKFLOW_COMPONENT_APIS,

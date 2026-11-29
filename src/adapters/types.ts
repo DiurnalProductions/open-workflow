@@ -4,9 +4,11 @@ import type {
   OpenWorkflowPluginManifest,
   PublicRelease,
   RoleDefinition,
+  SubmissionFulfillmentRecord,
   Tenant,
   TenantMember,
   TenantWorkspaceState,
+  WorkflowArtifact,
   WorkflowDefinition,
   WorkflowDocument,
 } from "../core/types";
@@ -58,4 +60,29 @@ export interface WorkflowBackendAdapter {
 export interface PublicMirrorAdapter {
   publishCleanRelease(tenant: Tenant, release: PublicRelease): Promise<{ url?: string }>;
   unpublishRelease?(tenant: Tenant, documentId: string, identifier: string): Promise<void>;
+}
+
+export interface ArtifactStorageAdapter {
+  putBlob(input: {
+    tenantId: string;
+    documentId: string;
+    artifactId: string;
+    filename: string;
+    mimeType: string;
+    bytes: Uint8Array;
+  }): Promise<{ storageKey: string; downloadUrl?: string }>;
+  getBlob(storageKey: string): Promise<{ bytes: Uint8Array; mimeType?: string } | null>;
+  deleteBlob(storageKey: string): Promise<void>;
+}
+
+export interface FulfillmentAdapter {
+  id: string;
+  name: string;
+  fulfillRelease(input: {
+    tenant: Tenant;
+    document: WorkflowDocument;
+    release: PublicRelease;
+    artifacts: WorkflowArtifact[];
+  }): Promise<SubmissionFulfillmentRecord>;
+  revokeRelease?(input: { tenant: Tenant; document: WorkflowDocument }): Promise<void>;
 }

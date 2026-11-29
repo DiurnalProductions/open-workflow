@@ -502,6 +502,54 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
               reason: payload.reason ? String(payload.reason) : undefined,
             });
             break;
+          case "upload_artifact": {
+            const bytes = new Uint8Array(Buffer.from(String(payload.fileBase64 || ""), "base64"));
+            await engine.uploadArtifact({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              filename: String(payload.filename || "artifact.bin"),
+              path: payload.path ? String(payload.path) : undefined,
+              mimeType: payload.mimeType ? String(payload.mimeType) : undefined,
+              bytes,
+              tags: Array.isArray(payload.tags) ? payload.tags.map(String) : undefined,
+            });
+            break;
+          }
+          case "upload_file_bundle": {
+            const rawFiles = Array.isArray(payload.files)
+              ? (payload.files as Array<{ path: string; fileBase64: string; mimeType?: string }>)
+              : [];
+            await engine.uploadFileBundle({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              bundleFilename: payload.bundleFilename ? String(payload.bundleFilename) : undefined,
+              files: rawFiles.map((f) => ({
+                path: f.path,
+                mimeType: f.mimeType,
+                bytes: new Uint8Array(Buffer.from(f.fileBase64 || "", "base64")),
+              })),
+              tags: Array.isArray(payload.tags) ? payload.tags.map(String) : undefined,
+            });
+            break;
+          }
+          case "remove_artifact":
+            await engine.removeArtifact({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              artifactId: String(payload.artifactId),
+            });
+            break;
+          case "update_commerce":
+            await engine.updateCommerceConfig({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              commerce: (payload.commerce ?? {}) as Record<string, unknown>,
+            });
+            break;
           case "save_template":
             await engine.saveDocumentTemplate({
               tenantId,
@@ -683,6 +731,27 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
         });
         sendJson(res, 200, { document: updatedDoc });
         return;
+      }
+
+      if (pathname.startsWith("/api/artifacts/") && method === "GET") {
+        const parts = pathname.slice("/api/artifacts/".length).split("/").filter(Boolean);
+        if (parts.length === 3) {
+          const tenantId = decodeURIComponent(parts[0]);
+          const documentId = decodeURIComponent(parts[1]);
+          const artifactId = decodeURIComponent(parts[2]);
+          const result = await engine.getArtifactBytes({ tenantId, documentId, artifactId });
+          if (!result) {
+            sendJson(res, 404, { error: "Artifact not found" });
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": result.mimeType,
+            "Content-Disposition": `attachment; filename="${result.artifact.filename.replace(/"/g, "")}"`,
+            "X-Artifact-SHA256": result.artifact.sha256,
+          });
+          res.end(Buffer.from(result.bytes));
+          return;
+        }
       }
 
       if (pathname.startsWith("/api/storage/")) {

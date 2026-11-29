@@ -25,7 +25,89 @@ export type Permission = (typeof PermissionValues)[number];
 
 export type UiProfile = "admin" | "counsel" | "legislator" | "basic" | "public";
 
-export type TenantDomain = "government" | "corporate" | "household" | "custom";
+export type TenantDomain = "government" | "corporate" | "household" | "marketplace" | "custom";
+
+export type SubmissionKind = "document" | "file_bundle" | "archive" | "hybrid";
+
+export interface ArchiveEntrySummary {
+  path: string;
+  sizeBytes: number;
+  mimeType: string;
+  sha256: string;
+  isDirectory?: boolean;
+  previewText?: string;
+}
+
+export interface ArtifactValidationIssue {
+  severity: "error" | "warning" | "info";
+  code: string;
+  path?: string;
+  message: string;
+}
+
+export interface ArtifactValidationReport {
+  validatorId: string;
+  valid: boolean;
+  issues: ArtifactValidationIssue[];
+  checkedAt: string;
+  extractedManifest?: Record<string, unknown>;
+}
+
+export interface WorkflowArtifact {
+  id: string;
+  filename: string;
+  path: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  kind: "file" | "archive" | "bundle_entry";
+  storageKey: string;
+  downloadUrl?: string;
+  inlineBase64?: string;
+  versionNumber: number;
+  uploadedByUid: string;
+  uploadedByName: string;
+  uploadedAt: string;
+  archiveEntries?: ArchiveEntrySummary[];
+  validation?: ArtifactValidationReport;
+  tags?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface ArtifactDiffEntry {
+  path: string;
+  status: "added" | "removed" | "modified" | "unchanged";
+  previousSha256?: string;
+  nextSha256?: string;
+  previousSizeBytes?: number;
+  nextSizeBytes?: number;
+}
+
+export interface SubmissionCommerceConfig {
+  enabled: boolean;
+  priceCents: number;
+  currency: string;
+  platformFeeBps: number;
+  creatorUid: string;
+  creatorEmail?: string;
+  creatorPayoutAccountId?: string;
+  creatorPayoutStatus?: "unlinked" | "onboarding" | "active" | "restricted";
+  licenseType?: string;
+  productId?: string;
+  checkoutUrl?: string;
+}
+
+export interface SubmissionFulfillmentRecord {
+  adapterId: string;
+  targetName: string;
+  status: "pending" | "embedded" | "failed" | "revoked";
+  externalId?: string;
+  embedUrl?: string;
+  manifestUrl?: string;
+  fulfilledAt: string;
+  error?: string;
+  payload?: Record<string, unknown>;
+}
 
 export type IdentityProviderKind = "entra_id" | "okta" | "google_workspace" | "oidc";
 
@@ -261,7 +343,12 @@ export interface DocumentRevision {
     | "publish"
     | "unpublish"
     | "legal_hold_updated"
-    | "sla_escalated";
+    | "sla_escalated"
+    | "artifact_uploaded"
+    | "artifact_removed"
+    | "commerce_updated"
+    | "fulfilled"
+    | "fulfillment_revoked";
   summary: string;
   publicVisible: boolean;
   timestamp: string;
@@ -273,8 +360,10 @@ export interface DocumentRevision {
     subtitle?: string;
     sections: DocumentSection[];
     metadata: Record<string, unknown>;
+    artifacts?: WorkflowArtifact[];
   };
   diffs: SectionDiff[];
+  artifactDiffs?: ArtifactDiffEntry[];
 }
 
 export interface PublicRelease {
@@ -284,6 +373,7 @@ export interface PublicRelease {
   title: string;
   subtitle?: string;
   documentType: string;
+  submissionKind?: SubmissionKind;
   published: boolean;
   publishedVersion: number;
   publishedAt: string;
@@ -293,6 +383,9 @@ export interface PublicRelease {
   statusLabel: string;
   cleanSections: DocumentSection[];
   metadata: Record<string, unknown>;
+  artifacts?: WorkflowArtifact[];
+  commerce?: SubmissionCommerceConfig;
+  fulfillment?: SubmissionFulfillmentRecord;
   publicHistory: Array<{
     versionNumber: number;
     stageName: string;
@@ -322,6 +415,7 @@ export interface WorkflowDocument {
   title: string;
   subtitle?: string;
   documentType: string;
+  submissionKind?: SubmissionKind;
   templateId?: string;
   workflowId: string;
   currentStageId: string;
@@ -334,6 +428,9 @@ export interface WorkflowDocument {
   legalHold?: WorkflowLegalHold;
   sections: DocumentSection[];
   metadata: Record<string, unknown>;
+  artifacts?: WorkflowArtifact[];
+  commerce?: SubmissionCommerceConfig;
+  fulfillment?: SubmissionFulfillmentRecord;
   amendments: ProposedAmendment[];
   comments: DocumentComment[];
   approvals: ApprovalRecord[];
@@ -352,6 +449,8 @@ export interface WorkflowDocument {
   updatedAt: string;
 }
 
+export type WorkflowSubmission = WorkflowDocument;
+
 export interface TemplateField {
   key: string;
   label: string;
@@ -367,6 +466,9 @@ export interface DocumentTemplate {
   description: string;
   domain: TenantDomain;
   documentType: string;
+  submissionKind?: SubmissionKind;
+  acceptedExtensions?: string[];
+  defaultCommerce?: Partial<SubmissionCommerceConfig>;
   defaultWorkflowId: string;
   identifierPrefix: string;
   fields: TemplateField[];
@@ -526,7 +628,7 @@ export const PluginManifestSchema = z.object({
   version: z.string().min(1),
   description: z.string().min(1),
   author: z.string().optional(),
-  domain: z.enum(["government", "corporate", "household", "custom"]).optional(),
+  domain: z.enum(["government", "corporate", "household", "marketplace", "custom"]).optional(),
   enabled: z.boolean().default(true),
   source: z.enum(["builtin", "url", "custom", "filesystem"]).optional(),
   workflows: z.array(z.any()).optional(),

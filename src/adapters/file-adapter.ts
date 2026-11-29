@@ -4,6 +4,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -21,7 +22,7 @@ import {
   type WorkflowDocument,
 } from "../core/types";
 import { InMemoryWorkflowAdapter } from "./memory-adapter";
-import type { WorkflowBackendAdapter } from "./types";
+import type { ArtifactStorageAdapter, WorkflowBackendAdapter } from "./types";
 
 export class JsonFileWorkflowAdapter implements WorkflowBackendAdapter {
   private readonly filePath: string;
@@ -210,4 +211,66 @@ export function loadPluginsFromDirectory(dirPath: string): OpenWorkflowPluginMan
     manifests.push(manifest);
   }
   return manifests;
+}
+
+export class LocalFileArtifactStorageAdapter implements ArtifactStorageAdapter {
+  private readonly rootDir: string;
+
+  constructor(baseDir: string) {
+    this.rootDir = path.resolve(baseDir, "artifacts");
+  }
+
+  private resolveSafe(storageKey: string): string {
+    const cleaned = storageKey.replace(/\\/g, "/").replace(/^\/+/, "");
+    const target = path.resolve(this.rootDir, cleaned);
+    if (!target.startsWith(this.rootDir + path.sep) && target !== this.rootDir) {
+      throw new Error(`Unsafe storage key "${storageKey}"`);
+    }
+    return target;
+  }
+
+  async putBlob(input: {
+    tenantId: string;
+    documentId: string;
+    artifactId: string;
+    filename: string;
+    mimeType: string;
+    bytes: Uint8Array;
+  }): Promise<{ storageKey: string; downloadUrl?: string }> {
+    const safeName = path.basename(input.filename).replace(/[^a-zA-Z0-9._-]/g, "_");
+    const storageKey = `${input.tenantId}/${input.documentId}/${input.artifactId}/${safeName}`;
+    const fullPath = this.resolveSafe(storageKey);
+    mkdirSync(path.dirname(fullPath), { recursive: true });
+    writeFileSync(fullPath, input.bytes);
+    writeFileSync(`${fullPath}.meta.json`, JSON.stringify({ mimeType: input.mimeType }), "utf8");
+    return { storageKey };
+  }
+
+  async getBlob(storageKey: string): Promise<{ bytes: Uint8Array; mimeType?: string } | null> {
+    const fullPath = this.resolveSafe(storageKey);
+    if (!existsSync(fullPath)) return null;
+    const raw = readFileSync(fullPath);
+    let mimeType: string | undefined;
+    if (existsSync(`${fullPath}.meta.json`)) {
+      try {
+        const meta = JSON.parse(readFileSync(`${fullPath}.meta.json`, "utf8")) as {
+          mimeType?: string;
+        };
+        mimeType = meta.mimeType;
+      } catch {
+        mimeType = undefined;
+      }
+    }
+    return { bytes: new Uint8Array(raw), mimeType };
+  }
+
+  async deleteBlob(storageKey: string): Promise<void> {
+    const fullPath = this.resolveSafe(storageKey);
+    if (existsSync(fullPath)) {
+      unlinkSync(fullPath);
+    }
+    if (existsSync(`${fullPath}.meta.json`)) {
+      unlinkSync(`${fullPath}.meta.json`);
+    }
+  }
 }

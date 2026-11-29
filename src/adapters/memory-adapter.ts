@@ -10,7 +10,7 @@ import type {
   WorkflowDefinition,
   WorkflowDocument,
 } from "../core/types";
-import type { WorkflowBackendAdapter } from "./types";
+import type { ArtifactStorageAdapter, WorkflowBackendAdapter } from "./types";
 
 interface MemoryBucket {
   tenant: Tenant;
@@ -338,5 +338,37 @@ export class InMemoryWorkflowAdapter implements WorkflowBackendAdapter {
         plugins: new Map((entry.plugins ?? []).map((p) => [p.id, structuredClone(p)])),
       });
     }
+  }
+}
+
+export class InMemoryArtifactStorageAdapter implements ArtifactStorageAdapter {
+  private readonly blobs = new Map<string, { bytes: Uint8Array; mimeType: string }>();
+
+  async putBlob(input: {
+    tenantId: string;
+    documentId: string;
+    artifactId: string;
+    filename: string;
+    mimeType: string;
+    bytes: Uint8Array;
+  }): Promise<{ storageKey: string; downloadUrl?: string }> {
+    const safeName = input.filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const storageKey = `${input.tenantId}/${input.documentId}/${input.artifactId}/${safeName}`;
+    const copy = new Uint8Array(input.bytes.byteLength);
+    copy.set(input.bytes);
+    this.blobs.set(storageKey, { bytes: copy, mimeType: input.mimeType });
+    return { storageKey };
+  }
+
+  async getBlob(storageKey: string): Promise<{ bytes: Uint8Array; mimeType?: string } | null> {
+    const found = this.blobs.get(storageKey);
+    if (!found) return null;
+    const copy = new Uint8Array(found.bytes.byteLength);
+    copy.set(found.bytes);
+    return { bytes: copy, mimeType: found.mimeType };
+  }
+
+  async deleteBlob(storageKey: string): Promise<void> {
+    this.blobs.delete(storageKey);
   }
 }

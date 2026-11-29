@@ -1,8 +1,24 @@
-import type { PublicMirrorAdapter, WorkflowBackendAdapter } from "../adapters/types";
+import type {
+  ArtifactStorageAdapter,
+  FulfillmentAdapter,
+  PublicMirrorAdapter,
+  WorkflowBackendAdapter,
+} from "../adapters/types";
 import { verifySignedActionToken, type ActionDecisionType } from "./action-tokens";
+import {
+  DEFAULT_SAFE_BUNDLE_VALIDATOR,
+  computeArtifactDiffs,
+  inferMimeType,
+  inspectZipArchive,
+  mergeValidationReports,
+  packFilesIntoZip,
+  sanitizeArchivePath,
+  type ArtifactValidator,
+} from "./artifacts";
 import {
   computeRevisionHash,
   computeSignatureDigest,
+  sha256BytesHex,
   sha256Hex,
   verifyRevisionChain,
   type AuditSignature,
@@ -50,6 +66,8 @@ export class ConcurrencyConflictError extends Error {
 import {
   PluginManifestSchema,
   type ApprovalRecord,
+  type ArtifactDiffEntry,
+  type ArtifactValidationReport,
   type DocumentComment,
   type DocumentRevision,
   type DocumentSection,
@@ -60,6 +78,9 @@ import {
   type PublicPortalData,
   type PublicRelease,
   type RoleDefinition,
+  type SubmissionCommerceConfig,
+  type SubmissionFulfillmentRecord,
+  type SubmissionKind,
   type Tenant,
   type TenantMember,
   type TenantWorkspaceState,
@@ -67,6 +88,7 @@ import {
   type UiProfile,
   type VoteBallot,
   type VoteSession,
+  type WorkflowArtifact,
   type WorkflowDefinition,
   type WorkflowDocument,
   type WorkflowStage,
@@ -144,18 +166,62 @@ export interface WorkflowEngineHookEvent {
   action: string;
   documentId?: string;
   actorUid: string;
+  document?: WorkflowDocument;
+  release?: PublicRelease;
+  fulfillment?: SubmissionFulfillmentRecord;
 }
 
 export type WorkflowEngineHook = (event: WorkflowEngineHookEvent) => void | Promise<void>;
 
 export interface WorkflowEngineOptions {
   pluginHooks?: WorkflowEngineHook[];
+  artifactStorage?: ArtifactStorageAdapter;
+  validators?: ArtifactValidator[];
+  fulfillmentAdapters?: FulfillmentAdapter[];
+  inlineBlobLimitBytes?: number;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes).toString("base64");
+  }
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  if (typeof Buffer !== "undefined") {
+    return new Uint8Array(Buffer.from(b64, "base64"));
+  }
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function stripInlineBlobs(artifacts?: WorkflowArtifact[]): WorkflowArtifact[] | undefined {
+  if (!artifacts) return undefined;
+  return artifacts.map((art) => {
+    const copy: WorkflowArtifact = { ...art };
+    delete copy.inlineBase64;
+    return copy;
+  });
 }
 
 export class WorkflowEngine {
   readonly backend: WorkflowBackendAdapter;
   readonly publicMirror?: PublicMirrorAdapter;
+  readonly artifactStorage?: ArtifactStorageAdapter;
   private readonly pluginHooks: WorkflowEngineHook[];
+  private readonly validators: ArtifactValidator[];
+  private readonly fulfillmentAdapters: FulfillmentAdapter[];
+  private readonly inlineBlobLimitBytes: number;
 
   constructor(
     backend: WorkflowBackendAdapter,
@@ -164,7 +230,11 @@ export class WorkflowEngine {
   ) {
     this.backend = backend;
     this.publicMirror = publicMirror;
+    this.artifactStorage = options?.artifactStorage;
     this.pluginHooks = options?.pluginHooks ?? [];
+    this.validators = options?.validators ?? [];
+    this.fulfillmentAdapters = options?.fulfillmentAdapters ?? [];
+    this.inlineBlobLimitBytes = options?.inlineBlobLimitBytes ?? 262144;
   }
 
   private async emitHook(event: WorkflowEngineHookEvent): Promise<void> {
@@ -288,7 +358,8 @@ export class WorkflowEngine {
     summary: string,
     previousSections: DocumentSection[],
     publicVisible: boolean,
-    attestationStatement?: string
+    attestationStatement?: string,
+    artifactDiffs?: ArtifactDiffEntry[]
   ): Promise<DocumentRevision> {
     const existing = await this.backend.listRevisions(tenantId, doc.id);
     const sorted = [...existing].sort((a, b) => a.versionNumber - b.versionNumber);
@@ -301,6 +372,7 @@ export class WorkflowEngine {
       subtitle: doc.subtitle,
       sections: doc.sections.map((s) => ({ ...s })),
       metadata: { ...doc.metadata },
+      artifacts: stripInlineBlobs(doc.artifacts),
     };
 
     const entryHash = await computeRevisionHash(
@@ -357,6 +429,7 @@ export class WorkflowEngine {
       signature,
       snapshot,
       diffs: computeDocumentDiff(previousSections, doc.sections),
+      artifactDiffs,
     };
     await this.backend.appendRevision(tenantId, rev);
     return rev;
@@ -509,6 +582,8 @@ export class WorkflowEngine {
     subtitle?: string;
     identifier?: string;
     documentType?: string;
+    submissionKind?: SubmissionKind;
+    commerce?: Partial<SubmissionCommerceConfig>;
     templateId?: string;
     workflowId?: string;
     sections?: DocumentSection[];
@@ -557,6 +632,38 @@ export class WorkflowEngine {
       input.identifier ||
       `${template?.identifierPrefix ?? "DOC"}-${Math.floor(1000 + Math.random() * 9000)}`;
 
+    const resolvedSubmissionKind: SubmissionKind =
+      input.submissionKind ?? template?.submissionKind ?? "document";
+    const mergedCommerce: SubmissionCommerceConfig | undefined =
+      input.commerce || template?.defaultCommerce
+        ? {
+            enabled: input.commerce?.enabled ?? template?.defaultCommerce?.enabled ?? false,
+            priceCents: Math.max(
+              0,
+              Math.round(input.commerce?.priceCents ?? template?.defaultCommerce?.priceCents ?? 0)
+            ),
+            currency: input.commerce?.currency ?? template?.defaultCommerce?.currency ?? "usd",
+            platformFeeBps: Math.min(
+              5000,
+              Math.max(
+                0,
+                Math.round(
+                  input.commerce?.platformFeeBps ??
+                    template?.defaultCommerce?.platformFeeBps ??
+                    1000
+                )
+              )
+            ),
+            creatorUid: input.commerce?.creatorUid ?? actor.member.uid,
+            creatorEmail: input.commerce?.creatorEmail ?? actor.member.email,
+            creatorPayoutAccountId: input.commerce?.creatorPayoutAccountId,
+            creatorPayoutStatus: input.commerce?.creatorPayoutStatus ?? "unlinked",
+            licenseType: input.commerce?.licenseType ?? template?.defaultCommerce?.licenseType,
+            productId: input.commerce?.productId,
+            checkoutUrl: input.commerce?.checkoutUrl,
+          }
+        : undefined;
+
     const doc: WorkflowDocument = {
       id: docId,
       tenantId: input.tenantId,
@@ -564,6 +671,7 @@ export class WorkflowEngine {
       title: input.title,
       subtitle: input.subtitle,
       documentType: input.documentType || template?.documentType || "Document",
+      submissionKind: resolvedSubmissionKind,
       templateId: template?.id,
       workflowId: workflow.id,
       currentStageId: initialStage.id,
@@ -572,6 +680,8 @@ export class WorkflowEngine {
       stageEnteredAt: timestamp,
       sections,
       metadata: mergedMetadata,
+      artifacts: [],
+      commerce: mergedCommerce,
       amendments: [],
       comments: [],
       approvals: [],
@@ -1912,6 +2022,7 @@ export class WorkflowEngine {
       title: doc.title,
       subtitle: doc.subtitle,
       documentType: doc.documentType,
+      submissionKind: doc.submissionKind,
       published: true,
       publishedVersion: doc.versionNumber,
       publishedAt: nowIso(),
@@ -1921,6 +2032,9 @@ export class WorkflowEngine {
       statusLabel: doc.status === "completed" ? "Enacted / Complete" : stage.name,
       cleanSections: doc.sections.map((s) => ({ ...s })),
       metadata: { ...doc.metadata },
+      artifacts: stripInlineBlobs(doc.artifacts),
+      commerce: doc.commerce ? { ...doc.commerce } : undefined,
+      fulfillment: doc.fulfillment ? { ...doc.fulfillment } : undefined,
       publicHistory,
       activeVote,
       closedVotes,
@@ -2008,7 +2122,40 @@ export class WorkflowEngine {
       }
     }
 
+    let fulfillment: SubmissionFulfillmentRecord | undefined;
+    if (this.fulfillmentAdapters.length > 0 && (updatedDoc.artifacts?.length ?? 0) > 0) {
+      const adapter = this.fulfillmentAdapters[0];
+      fulfillment = await adapter.fulfillRelease({
+        tenant,
+        document: updatedDoc,
+        release,
+        artifacts: updatedDoc.artifacts ?? [],
+      });
+      updatedDoc.fulfillment = fulfillment;
+      release = { ...release, fulfillment };
+      await this.backend.saveDocument(input.tenantId, updatedDoc);
+      await this.recordRevision(
+        input.tenantId,
+        updatedDoc,
+        stage,
+        actor,
+        "fulfilled",
+        `Embedded ${updatedDoc.identifier} via ${adapter.name} (${fulfillment.status})`,
+        doc.sections,
+        true
+      );
+    }
+
     await this.backend.savePublicRelease(input.tenantId, release);
+    await this.emitHook({
+      tenantId: input.tenantId,
+      action: "publish",
+      documentId: updatedDoc.id,
+      actorUid: actor.member.uid,
+      document: updatedDoc,
+      release,
+      fulfillment,
+    });
     return { document: updatedDoc, release };
   }
 
@@ -2019,14 +2166,30 @@ export class WorkflowEngine {
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     assertPermission(actor.member, actor.role, "public:unpublish");
+    const tenant = await this.backend.getTenant(input.tenantId);
     const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
     this.assertNotUnderLegalHold(doc);
+
+    let nextFulfillment = doc.fulfillment;
+    if (tenant && doc.fulfillment && doc.fulfillment.status === "embedded") {
+      const matchingAdapter = this.fulfillmentAdapters.find(
+        (a) => a.id === doc.fulfillment?.adapterId
+      );
+      if (matchingAdapter?.revokeRelease) {
+        await matchingAdapter.revokeRelease({ tenant, document: doc });
+      }
+      nextFulfillment = {
+        ...doc.fulfillment,
+        status: "revoked",
+      };
+    }
 
     const updatedDoc: WorkflowDocument = {
       ...doc,
       versionNumber: doc.versionNumber + 1,
       updatedAt: nowIso(),
       publicRelease: { published: false },
+      fulfillment: nextFulfillment,
     };
 
     await this.backend.saveDocument(input.tenantId, updatedDoc);
@@ -2041,6 +2204,399 @@ export class WorkflowEngine {
       doc.sections,
       false
     );
+    await this.emitHook({
+      tenantId: input.tenantId,
+      action: "unpublish",
+      documentId: updatedDoc.id,
+      actorUid: actor.member.uid,
+      document: updatedDoc,
+      fulfillment: nextFulfillment,
+    });
+    return updatedDoc;
+  }
+
+  async uploadArtifact(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    filename: string;
+    path?: string;
+    mimeType?: string;
+    bytes: Uint8Array;
+    tags?: string[];
+    metadata?: Record<string, unknown>;
+    extraValidators?: ArtifactValidator[];
+  }): Promise<{
+    document: WorkflowDocument;
+    artifact: WorkflowArtifact;
+    validation: ArtifactValidationReport;
+  }> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "document:edit") &&
+      !hasPermission(actor.member, actor.role, "document:create")
+    ) {
+      assertPermission(actor.member, actor.role, "document:edit");
+    }
+
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
+
+    if (
+      stage.kind !== "draft" &&
+      !canEditAtStage(actor.member, actor.role, stage) &&
+      !hasPermission(actor.member, actor.role, "workflow:override")
+    ) {
+      throw new Error(`Role "${actor.role.name}" cannot upload artifacts at stage "${stage.name}"`);
+    }
+
+    const rawPath = input.path || input.filename;
+    const pathCheck = sanitizeArchivePath(rawPath);
+    if (!pathCheck.safe) {
+      throw new Error(`Unsafe artifact path "${rawPath}"`);
+    }
+
+    const mimeType = input.mimeType || inferMimeType(input.filename);
+    const isArchive =
+      input.filename.toLowerCase().endsWith(".zip") || mimeType === "application/zip";
+    const sha256 = await sha256BytesHex(input.bytes);
+    const artifactId = makeId("art");
+    const timestamp = nowIso();
+    const nextVersion = doc.versionNumber + 1;
+
+    let archiveEntries: WorkflowArtifact["archiveEntries"];
+    let zipIssues: ArtifactValidationReport["issues"] = [];
+    let extractedJsonFiles: Record<string, unknown> = {};
+
+    if (isArchive) {
+      const inspected = await inspectZipArchive(input.bytes);
+      archiveEntries = inspected.entries;
+      zipIssues = inspected.issues;
+      extractedJsonFiles = inspected.extractedJsonFiles;
+    }
+
+    let storageKey = `inline://${input.tenantId}/${doc.id}/${artifactId}/${pathCheck.normalized}`;
+    let downloadUrl: string | undefined;
+    let inlineBase64: string | undefined;
+
+    if (this.artifactStorage) {
+      const stored = await this.artifactStorage.putBlob({
+        tenantId: input.tenantId,
+        documentId: doc.id,
+        artifactId,
+        filename: input.filename,
+        mimeType,
+        bytes: input.bytes,
+      });
+      storageKey = stored.storageKey;
+      downloadUrl = stored.downloadUrl;
+    } else if (input.bytes.byteLength <= this.inlineBlobLimitBytes) {
+      inlineBase64 = bytesToBase64(input.bytes);
+    }
+
+    const draftArtifact: WorkflowArtifact = {
+      id: artifactId,
+      filename: input.filename,
+      path: pathCheck.normalized,
+      mimeType,
+      sizeBytes: input.bytes.byteLength,
+      sha256,
+      kind: isArchive ? "archive" : "file",
+      storageKey,
+      downloadUrl,
+      inlineBase64,
+      versionNumber: nextVersion,
+      uploadedByUid: actor.member.uid,
+      uploadedByName: actor.member.displayName,
+      uploadedAt: timestamp,
+      archiveEntries,
+      tags: input.tags,
+      metadata: input.metadata,
+    };
+
+    const existingArtifacts = doc.artifacts ?? [];
+    const nextArtifactsWithoutVal = [
+      ...existingArtifacts.filter((a) => a.path !== pathCheck.normalized),
+      draftArtifact,
+    ];
+
+    const effectiveKind: SubmissionKind =
+      doc.submissionKind && doc.submissionKind !== "document"
+        ? doc.submissionKind
+        : isArchive
+          ? "archive"
+          : "file_bundle";
+
+    const candidateDoc: WorkflowDocument = {
+      ...doc,
+      submissionKind: effectiveKind,
+      artifacts: nextArtifactsWithoutVal,
+    };
+
+    const reports: ArtifactValidationReport[] = [];
+    if (zipIssues.length > 0) {
+      reports.push({
+        validatorId: "zip-inspector",
+        valid: !zipIssues.some((i) => i.severity === "error"),
+        issues: zipIssues,
+        checkedAt: timestamp,
+      });
+    }
+
+    const allValidators: ArtifactValidator[] = [
+      DEFAULT_SAFE_BUNDLE_VALIDATOR,
+      ...this.validators,
+      ...(input.extraValidators ?? []),
+    ];
+
+    for (const validator of allValidators) {
+      if (
+        validator.supportedSubmissionKinds &&
+        validator.supportedSubmissionKinds.length > 0 &&
+        !validator.supportedSubmissionKinds.includes(effectiveKind)
+      ) {
+        continue;
+      }
+      const report = await validator.validate({
+        document: candidateDoc,
+        artifact: draftArtifact,
+        artifacts: nextArtifactsWithoutVal,
+        bytes: input.bytes,
+        archiveEntries,
+        extractedJsonFiles,
+      });
+      reports.push(report);
+    }
+
+    const validation = mergeValidationReports(reports);
+    const finalArtifact: WorkflowArtifact = {
+      ...draftArtifact,
+      validation,
+    };
+    const nextArtifacts = [
+      ...existingArtifacts.filter((a) => a.path !== pathCheck.normalized),
+      finalArtifact,
+    ];
+    const artifactDiffs = computeArtifactDiffs(existingArtifacts, nextArtifacts);
+
+    const updatedDoc: WorkflowDocument = {
+      ...doc,
+      submissionKind: effectiveKind,
+      versionNumber: nextVersion,
+      artifacts: nextArtifacts,
+      updatedAt: timestamp,
+    };
+
+    await this.backend.saveDocument(input.tenantId, updatedDoc);
+    await this.recordRevision(
+      input.tenantId,
+      updatedDoc,
+      stage,
+      actor,
+      "artifact_uploaded",
+      `Uploaded ${finalArtifact.kind} "${finalArtifact.filename}" (${finalArtifact.sizeBytes} bytes, sha256:${finalArtifact.sha256.slice(0, 12)})`,
+      doc.sections,
+      true,
+      undefined,
+      artifactDiffs
+    );
+    await this.emitHook({
+      tenantId: input.tenantId,
+      action: "artifact_uploaded",
+      documentId: updatedDoc.id,
+      actorUid: actor.member.uid,
+      document: updatedDoc,
+    });
+
+    return { document: updatedDoc, artifact: finalArtifact, validation };
+  }
+
+  async uploadFileBundle(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    bundleFilename?: string;
+    files: Array<{ path: string; bytes: Uint8Array; mimeType?: string }>;
+    tags?: string[];
+    metadata?: Record<string, unknown>;
+    extraValidators?: ArtifactValidator[];
+  }): Promise<{
+    document: WorkflowDocument;
+    artifact: WorkflowArtifact;
+    validation: ArtifactValidationReport;
+  }> {
+    if (!input.files || input.files.length === 0) {
+      throw new Error("At least one file is required to create a bundle");
+    }
+    const { doc } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    const packed = packFilesIntoZip(
+      input.files.map((f) => ({ path: f.path, bytes: f.bytes }))
+    );
+    const slug = doc.identifier.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "submission";
+    const filename = input.bundleFilename?.trim() || `${slug}-bundle.zip`;
+    return this.uploadArtifact({
+      tenantId: input.tenantId,
+      documentId: input.documentId,
+      actorUid: input.actorUid,
+      filename: filename.toLowerCase().endsWith(".zip") ? filename : `${filename}.zip`,
+      mimeType: "application/zip",
+      bytes: packed,
+      tags: input.tags,
+      metadata: {
+        ...(input.metadata ?? {}),
+        packedFileCount: input.files.length,
+      },
+      extraValidators: input.extraValidators,
+    });
+  }
+
+  async removeArtifact(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    artifactId: string;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    assertPermission(actor.member, actor.role, "document:edit");
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
+
+    const existing = doc.artifacts ?? [];
+    const target = existing.find((a) => a.id === input.artifactId);
+    if (!target) {
+      throw new Error(`Artifact "${input.artifactId}" not found`);
+    }
+
+    if (this.artifactStorage && !target.storageKey.startsWith("inline://")) {
+      await this.artifactStorage.deleteBlob(target.storageKey);
+    }
+
+    const nextArtifacts = existing.filter((a) => a.id !== input.artifactId);
+    const artifactDiffs = computeArtifactDiffs(existing, nextArtifacts);
+    const updatedDoc: WorkflowDocument = {
+      ...doc,
+      versionNumber: doc.versionNumber + 1,
+      artifacts: nextArtifacts,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updatedDoc);
+    await this.recordRevision(
+      input.tenantId,
+      updatedDoc,
+      stage,
+      actor,
+      "artifact_removed",
+      `Removed artifact "${target.filename}"`,
+      doc.sections,
+      true,
+      undefined,
+      artifactDiffs
+    );
+    return updatedDoc;
+  }
+
+  async getArtifactBytes(input: {
+    tenantId: string;
+    documentId: string;
+    artifactId: string;
+  }): Promise<{ artifact: WorkflowArtifact; bytes: Uint8Array; mimeType: string } | null> {
+    const doc = await this.backend.getDocument(input.tenantId, input.documentId);
+    if (!doc) return null;
+    const artifact = (doc.artifacts ?? []).find((a) => a.id === input.artifactId);
+    if (!artifact) return null;
+
+    if (this.artifactStorage && !artifact.storageKey.startsWith("inline://")) {
+      const stored = await this.artifactStorage.getBlob(artifact.storageKey);
+      if (stored) {
+        return {
+          artifact,
+          bytes: stored.bytes,
+          mimeType: stored.mimeType || artifact.mimeType,
+        };
+      }
+    }
+
+    if (artifact.inlineBase64) {
+      return {
+        artifact,
+        bytes: base64ToBytes(artifact.inlineBase64),
+        mimeType: artifact.mimeType,
+      };
+    }
+
+    return null;
+  }
+
+  async updateCommerceConfig(input: {
+    tenantId: string;
+    documentId: string;
+    actorUid: string;
+    commerce: Partial<SubmissionCommerceConfig>;
+  }): Promise<WorkflowDocument> {
+    const actor = await this.resolveActor(input.tenantId, input.actorUid);
+    if (
+      !hasPermission(actor.member, actor.role, "document:edit") &&
+      !hasPermission(actor.member, actor.role, "tenant:manage")
+    ) {
+      assertPermission(actor.member, actor.role, "document:edit");
+    }
+
+    const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
+
+    const prev = doc.commerce;
+    const priceCents =
+      input.commerce.priceCents !== undefined
+        ? Math.round(input.commerce.priceCents)
+        : (prev?.priceCents ?? 0);
+    const platformFeeBps =
+      input.commerce.platformFeeBps !== undefined
+        ? Math.round(input.commerce.platformFeeBps)
+        : (prev?.platformFeeBps ?? 1000);
+
+    if (priceCents < 0) {
+      throw new Error("Price must be zero or positive");
+    }
+    if (platformFeeBps < 0 || platformFeeBps > 5000) {
+      throw new Error("Platform fee must be between 0 and 5000 basis points (0%-50%)");
+    }
+
+    const nextCommerce: SubmissionCommerceConfig = {
+      enabled: input.commerce.enabled ?? prev?.enabled ?? true,
+      priceCents,
+      currency: input.commerce.currency ?? prev?.currency ?? "usd",
+      platformFeeBps,
+      creatorUid: input.commerce.creatorUid ?? prev?.creatorUid ?? doc.createdByUid,
+      creatorEmail: input.commerce.creatorEmail ?? prev?.creatorEmail ?? actor.member.email,
+      creatorPayoutAccountId:
+        input.commerce.creatorPayoutAccountId ?? prev?.creatorPayoutAccountId,
+      creatorPayoutStatus:
+        input.commerce.creatorPayoutStatus ?? prev?.creatorPayoutStatus ?? "unlinked",
+      licenseType: input.commerce.licenseType ?? prev?.licenseType,
+      productId: input.commerce.productId ?? prev?.productId,
+      checkoutUrl: input.commerce.checkoutUrl ?? prev?.checkoutUrl,
+    };
+
+    const updatedDoc: WorkflowDocument = {
+      ...doc,
+      versionNumber: doc.versionNumber + 1,
+      commerce: nextCommerce,
+      updatedAt: nowIso(),
+    };
+
+    await this.backend.saveDocument(input.tenantId, updatedDoc);
+    await this.recordRevision(
+      input.tenantId,
+      updatedDoc,
+      stage,
+      actor,
+      "commerce_updated",
+      `Updated marketplace pricing (${nextCommerce.enabled ? `$${(nextCommerce.priceCents / 100).toFixed(2)}, ${(nextCommerce.platformFeeBps / 100).toFixed(1)}% platform fee` : "disabled"})`,
+      doc.sections,
+      false
+    );
+    await this.syncPublicReleaseSnapshots(input.tenantId, updatedDoc, stage);
     return updatedDoc;
   }
 

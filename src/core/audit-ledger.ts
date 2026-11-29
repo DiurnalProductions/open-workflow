@@ -36,16 +36,21 @@ export function canonicalJson(val: unknown): string {
   return JSON.stringify(stableSortValue(val));
 }
 
-export async function sha256Hex(input: string): Promise<string> {
-  const bytes = new TextEncoder().encode(input);
+export async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
   if (typeof globalThis !== "undefined" && globalThis.crypto?.subtle) {
-    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", copy.buffer);
     return Array.from(new Uint8Array(digest))
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
   }
   const nodeCrypto = await import("node:crypto");
   return nodeCrypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  return sha256BytesHex(new TextEncoder().encode(input));
 }
 
 export async function computeRevisionHash(

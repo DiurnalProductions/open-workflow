@@ -1,6 +1,8 @@
+import type { ArtifactValidator } from "../core/artifacts";
 import type { DocumentExporter } from "../core/exporters";
 import type { DocumentImporter } from "../core/importers";
 import { hasPermission } from "../core/permissions";
+import type { FulfillmentAdapter } from "../adapters/types";
 import {
   PluginManifestSchema,
   type DeclarativeExporterDefinition,
@@ -18,6 +20,8 @@ export interface OpenWorkflowCodePlugin extends OpenWorkflowPluginManifest {
   exporters?: DocumentExporter[];
   importers?: DocumentImporter[];
   hooks?: WorkflowEngineHook[];
+  validators?: ArtifactValidator[];
+  fulfillmentAdapters?: FulfillmentAdapter[];
 }
 
 export class PluginRegistry {
@@ -94,6 +98,14 @@ export class PluginRegistry {
 
   getHooks(): WorkflowEngineHook[] {
     return this.getEnabled().flatMap((p) => p.hooks ?? []);
+  }
+
+  getValidators(): ArtifactValidator[] {
+    return this.getEnabled().flatMap((p) => p.validators ?? []);
+  }
+
+  getFulfillmentAdapters(): FulfillmentAdapter[] {
+    return this.getEnabled().flatMap((p) => p.fulfillmentAdapters ?? []);
   }
 
   static validateManifest(raw: unknown): OpenWorkflowPluginManifest {
