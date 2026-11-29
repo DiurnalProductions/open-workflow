@@ -12,7 +12,7 @@ import type {
   WorkflowDefinition,
   WorkflowDocument,
 } from "../core/types";
-import { OPEN_WORKFLOW_CATALOG_ID } from "./catalog";
+import { OPEN_WORKFLOW_CATALOG_ID } from "./schemas";
 
 export interface SurfaceComposerInput {
   surfaceId?: string;

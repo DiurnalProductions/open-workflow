@@ -7,9 +7,9 @@ export type { WorkflowBackendAdapter, PublicMirrorAdapter } from "./adapters/typ
 export { InMemoryWorkflowAdapter } from "./adapters/memory-adapter";
 export {
   OPEN_WORKFLOW_CATALOG_ID,
-  OPEN_WORKFLOW_COMPONENTS,
-  openWorkflowCatalog,
-} from "./a2ui/catalog";
+  OPEN_WORKFLOW_COMPONENT_APIS,
+  openWorkflowSchemaCatalog,
+} from "./a2ui/schemas";
 export {
   buildRoleAdaptiveSurfaceMessages,
   type SurfaceComposerInput,
