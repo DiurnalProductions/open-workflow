@@ -1,3 +1,4 @@
+import { strToU8, zipSync } from "fflate";
 import {
   DeletedTextRun,
   Document,
@@ -9,6 +10,7 @@ import {
   type ParagraphChild,
 } from "docx";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import { verifyRevisionChain } from "./audit-ledger";
 import { computeWordDiff } from "./diff";
 import type {
   DeclarativeExporterDefinition,
@@ -615,6 +617,118 @@ export async function exportWithDeclarativeTemplate(
   };
 }
 
+export interface CompliancePacketOptions {
+  stripPrivileged?: boolean;
+  includeVotes?: boolean;
+  packetTitle?: string;
+  certificationNotice?: string;
+}
+
+export async function exportCompliancePacketZip(
+  doc: WorkflowDocument,
+  revisions: DocumentRevision[],
+  options: CompliancePacketOptions = {}
+): Promise<ExportResult> {
+  const stripPrivileged = options.stripPrivileged !== false;
+  const includeVotes = options.includeVotes !== false;
+  const sortedRevisions = [...revisions].sort((a, b) => a.versionNumber - b.versionNumber);
+
+  const visibleRevisions = stripPrivileged
+    ? sortedRevisions.filter((r) => r.publicVisible)
+    : sortedRevisions;
+
+  const visibleComments = stripPrivileged
+    ? doc.comments.filter((c) => c.visibility === "public")
+    : doc.comments;
+
+  const excludedPrivilegedRevisions = sortedRevisions.filter((r) => !r.publicVisible);
+  const excludedPrivilegedComments = doc.comments.filter((c) => c.visibility !== "public");
+
+  const [pdfResult, mdResult, chainReport] = await Promise.all([
+    exportToPdf(doc, visibleRevisions, {
+      mode: "clean",
+      includeHistory: true,
+      includeVotes,
+      includeMetadata: true,
+    }),
+    exportToMarkdown(doc, visibleRevisions, {
+      mode: "clean",
+      includeHistory: true,
+      includeVotes,
+      includeMetadata: true,
+    }),
+    verifyRevisionChain(sortedRevisions),
+  ]);
+
+  const files: Record<string, Uint8Array> = {
+    "clean-document.pdf": pdfResult.bytes,
+    "clean-document.md": mdResult.bytes,
+    "audit-ledger.json": strToU8(
+      JSON.stringify(
+        {
+          packetTitle: options.packetTitle || `${doc.identifier} Certified Compliance Packet`,
+          generatedAt: new Date().toISOString(),
+          documentId: doc.id,
+          identifier: doc.identifier,
+          title: doc.title,
+          versionNumber: doc.versionNumber,
+          status: doc.status,
+          legalHold: doc.legalHold ?? null,
+          stripPrivileged,
+          excludedPrivilegedCount: {
+            revisions: excludedPrivilegedRevisions.length,
+            comments: excludedPrivilegedComments.length,
+          },
+          comments: visibleComments,
+          revisions: visibleRevisions.map((r) => ({
+            versionNumber: r.versionNumber,
+            stageName: r.stageName,
+            actionType: r.actionType,
+            summary: r.summary,
+            actorName: r.actorName,
+            actorRole: r.actorRole,
+            timestamp: r.timestamp,
+            prevHash: r.prevHash ?? null,
+            entryHash: r.entryHash ?? null,
+            signature: r.signature ?? null,
+          })),
+        },
+        null,
+        2
+      )
+    ),
+    "chain-verification.json": strToU8(
+      JSON.stringify(
+        {
+          ...chainReport,
+          certificationNotice:
+            options.certificationNotice ||
+            "SHA-256 tamper-evident ledger verified by Open Workflow.",
+        },
+        null,
+        2
+      )
+    ),
+  };
+
+  if (includeVotes) {
+    files["votes.json"] = strToU8(
+      JSON.stringify(
+        doc.votes.filter((v) => !stripPrivileged || v.publicVisible),
+        null,
+        2
+      )
+    );
+  }
+
+  const zipBytes = zipSync(files);
+  return {
+    filename: `${sanitizeFilename(doc.identifier)}-compliance-packet-v${doc.versionNumber}.zip`,
+    mimeType: "application/zip",
+    bytes: zipBytes,
+  };
+}
+
 export function createDeclarativeExporter(def: DeclarativeExporterDefinition): DocumentExporter {
   return {
     format: def.formatId,
@@ -670,6 +784,17 @@ export class DocumentExporterRegistry {
       mimeType: "application/json",
       extension: "json",
       export: exportToJson,
+    });
+    this.register({
+      format: "compliance_packet_zip",
+      label: "Compliance Packet (.zip)",
+      mimeType: "application/zip",
+      extension: "zip",
+      export: (doc, revisions, options) =>
+        exportCompliancePacketZip(doc, revisions, {
+          stripPrivileged: options.mode === "clean",
+          includeVotes: options.includeVotes,
+        }),
     });
   }
 

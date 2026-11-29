@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import type { ActionPayload } from "@a2ui/web_core";
 import { LocalRuleGenUIProvider, type GenUIProvider } from "../a2ui/genui-provider";
 import { buildRoleAdaptiveSurfaceMessages } from "../a2ui/surface-composer";
+import { verifyRevisionChain, type ChainVerificationResult } from "../core/audit-ledger";
 import { computeDocumentDiff } from "../core/diff";
 import {
   DocumentExporterRegistry,
@@ -214,6 +215,8 @@ export function OpenWorkflowStudio({
 
   const [pluginUrlInput, setPluginUrlInput] = useState("");
   const [pluginJsonInput, setPluginJsonInput] = useState("");
+  const [legalHoldReason, setLegalHoldReason] = useState("Records preservation / litigation hold");
+  const [chainVerification, setChainVerification] = useState<ChainVerificationResult | null>(null);
 
   useEffect(() => {
     setActingUid(currentUserUid);
@@ -262,6 +265,20 @@ export function OpenWorkflowStudio({
     if (!activeDoc) return [];
     return workspace.revisionsByDocument[activeDoc.id] ?? [];
   }, [workspace.revisionsByDocument, activeDoc]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (activeRevisions.length === 0) {
+      setChainVerification(null);
+      return;
+    }
+    verifyRevisionChain(activeRevisions).then((res) => {
+      if (!cancelled) setChainVerification(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRevisions]);
 
   useEffect(() => {
     if (activeDoc) {
@@ -326,7 +343,12 @@ export function OpenWorkflowStudio({
   const pluginExtraFormats = useMemo(() => {
     return exporterRegistry
       .listFormats()
-      .filter((f) => !["pdf", "docx", "md", "txt", "html", "json"].includes(f.format));
+      .filter(
+        (f) =>
+          !["pdf", "docx", "md", "txt", "html", "json", "compliance_packet_zip"].includes(
+            f.format
+          )
+      );
   }, [exporterRegistry]);
 
   const activeDiagnostic = useMemo(() => {
@@ -477,6 +499,9 @@ export function OpenWorkflowStudio({
               decision: payload.decision as "approved" | "rejected" | "changes_requested",
               note: String(payload.note || "Stage decision"),
               branchStageId: payload.branchStageId ? String(payload.branchStageId) : undefined,
+              attestationStatement: payload.attestationStatement
+                ? String(payload.attestationStatement)
+                : undefined,
             });
             break;
           case "evaluate_sla":
@@ -1125,6 +1150,13 @@ export function OpenWorkflowStudio({
                           {fmt.toUpperCase()}
                         </button>
                       ))}
+                      <button
+                        type="button"
+                        style={{ ...btnStyle, borderColor: "#0f766e", color: "#0f766e" }}
+                        onClick={() => handleExport("compliance_packet_zip", "clean")}
+                      >
+                        Compliance ZIP
+                      </button>
                       {pluginExtraFormats.map((pf) => (
                         <button
                           key={pf.format}
@@ -1138,6 +1170,39 @@ export function OpenWorkflowStudio({
                     </div>
                   ) : null}
                 </div>
+
+                {hasPermission(activeMember, activeRole, "workflow:override") ||
+                hasPermission(activeMember, activeRole, "tenant:manage") ? (
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--ow-border, #e2e8f0)", fontSize: 12 }}>
+                    <span style={{ fontWeight: 700, color: activeDoc.legalHold?.active ? "#b91c1c" : "#15803d" }}>
+                      {activeDoc.legalHold?.active ? "LEGAL HOLD ACTIVE" : "No Legal Hold"}
+                    </span>
+                    <input
+                      type="text"
+                      value={legalHoldReason}
+                      onChange={(e) => setLegalHoldReason(e.target.value)}
+                      placeholder="Legal hold reason..."
+                      style={{ ...inputStyle, flex: "1 1 200px", fontSize: 12 }}
+                    />
+                    <button
+                      type="button"
+                      style={{ ...btnStyle, fontSize: 12, borderColor: activeDoc.legalHold?.active ? "#15803d" : "#b91c1c", color: activeDoc.legalHold?.active ? "#15803d" : "#b91c1c" }}
+                      onClick={() =>
+                        runMutation(
+                          "set_legal_hold",
+                          {
+                            documentId: activeDoc.id,
+                            active: !activeDoc.legalHold?.active,
+                            reason: legalHoldReason || "Administrative hold",
+                          },
+                          activeDoc.legalHold?.active ? "Releasing Legal Hold..." : "Applying Legal Hold..."
+                        )
+                      }
+                    >
+                      {activeDoc.legalHold?.active ? "Release Legal Hold" : "Place Legal Hold"}
+                    </button>
+                  </div>
+                ) : null}
 
                 {canEditDoc ? (
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1311,9 +1376,28 @@ export function OpenWorkflowStudio({
           {resolvedTab === "history" && activeDoc ? (
             <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-                <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
-                  Revision History & Word Diffs ({activeRevisions.length} versions)
-                </h2>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
+                    Revision History & Word Diffs ({activeRevisions.length} versions)
+                  </h2>
+                  {chainVerification ? (
+                    <span
+                      data-testid="audit-chain-badge"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 700,
+                        padding: "3px 9px",
+                        borderRadius: 999,
+                        background: chainVerification.valid ? "#dcfce7" : "#fee2e2",
+                        color: chainVerification.valid ? "#166534" : "#991b1b",
+                      }}
+                    >
+                      {chainVerification.valid
+                        ? `Verified SHA-256 Chain (${chainVerification.checkedCount})`
+                        : `Chain Tamper Detected @ v${chainVerification.brokenAtVersion ?? "?"}`}
+                    </span>
+                  ) : null}
+                </div>
                 {activeRevisions.length > 0 ? (
                   <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                     <label style={{ fontSize: 12 }}>

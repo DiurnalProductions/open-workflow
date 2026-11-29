@@ -397,6 +397,9 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
               decision: payload.decision as "approved" | "rejected" | "changes_requested",
               note: String(payload.note || "Stage decision"),
               branchStageId: payload.branchStageId ? String(payload.branchStageId) : undefined,
+              attestationStatement: payload.attestationStatement
+                ? String(payload.attestationStatement)
+                : undefined,
             });
             break;
           case "evaluate_sla":

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { AuditSignature } from "./audit-ledger";
 
 export const PermissionValues = [
   "document:create",
@@ -180,6 +181,8 @@ export interface ApprovalRecord {
   decision: "approved" | "rejected" | "changes_requested";
   note: string;
   timestamp: string;
+  signature?: AuditSignature;
+  actionTokenNonce?: string;
 }
 
 export interface VoteBallot {
@@ -250,6 +253,9 @@ export interface DocumentRevision {
   summary: string;
   publicVisible: boolean;
   timestamp: string;
+  prevHash?: string;
+  entryHash?: string;
+  signature?: AuditSignature;
   snapshot: {
     title: string;
     subtitle?: string;

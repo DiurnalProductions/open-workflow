@@ -151,6 +151,8 @@ const MetricStripCardComponent = createComponentImplementation(MetricStripCardAp
 const DecisionActionCardComponent = createComponentImplementation(DecisionActionCardApi, ({ props }) => {
   const surface = useA2uiSurface();
   const [note, setNote] = useState("");
+  const [signAttestation, setSignAttestation] = useState(false);
+  const [attestationText, setAttestationText] = useState("I certify under institutional record that this action is accurate and authorized.");
 
   const emit = (name: string, extra: Record<string, unknown>) => {
     surface?.dispatchAction(
@@ -160,6 +162,9 @@ const DecisionActionCardComponent = createComponentImplementation(DecisionAction
           context: {
             documentId: props.documentId,
             note: note || `${name} recorded from A2UI control`,
+            ...(name === "record_decision" && signAttestation && attestationText.trim()
+              ? { attestationStatement: attestationText.trim() }
+              : {}),
             ...extra,
           },
         },
@@ -181,6 +186,27 @@ const DecisionActionCardComponent = createComponentImplementation(DecisionAction
         aria-label="Decision note"
         style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--ow-border, #cbd5e1)", marginBottom: 10, fontSize: 13, background: "transparent" }}
       />
+      {props.canApprove || props.canReject ? (
+        <div style={{ marginBottom: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={signAttestation}
+              onChange={(e) => setSignAttestation(e.target.checked)}
+            />
+            Attach SHA-256 E-Signature Attestation
+          </label>
+          {signAttestation ? (
+            <input
+              type="text"
+              value={attestationText}
+              onChange={(e) => setAttestationText(e.target.value)}
+              aria-label="Attestation statement"
+              style={{ width: "100%", padding: "6px 10px", borderRadius: 8, border: "1px solid var(--ow-border, #cbd5e1)", fontSize: 12, background: "transparent" }}
+            />
+          ) : null}
+        </div>
+      ) : null}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         {props.canSubmit ? (
           <button

@@ -1,4 +1,12 @@
 import type { PublicMirrorAdapter, WorkflowBackendAdapter } from "../adapters/types";
+import {
+  computeRevisionHash,
+  computeSignatureDigest,
+  sha256Hex,
+  verifyRevisionChain,
+  type AuditSignature,
+  type ChainVerificationResult,
+} from "./audit-ledger";
 import { computeDocumentDiff } from "./diff";
 import { DocumentImporterRegistry, type DocumentImporter } from "./importers";
 import {
@@ -273,8 +281,58 @@ export class WorkflowEngine {
     actionType: DocumentRevision["actionType"],
     summary: string,
     previousSections: DocumentSection[],
-    publicVisible: boolean
+    publicVisible: boolean,
+    attestationStatement?: string
   ): Promise<DocumentRevision> {
+    const existing = await this.backend.listRevisions(tenantId, doc.id);
+    const sorted = [...existing].sort((a, b) => a.versionNumber - b.versionNumber);
+    const latest = sorted[sorted.length - 1];
+    const prevHash = latest?.entryHash ?? "GENESIS";
+    const timestamp = doc.updatedAt || nowIso();
+
+    const snapshot = {
+      title: doc.title,
+      subtitle: doc.subtitle,
+      sections: doc.sections.map((s) => ({ ...s })),
+      metadata: { ...doc.metadata },
+    };
+
+    const entryHash = await computeRevisionHash(
+      {
+        documentId: doc.id,
+        versionNumber: doc.versionNumber,
+        stageId: stage.id,
+        actorUid: actor.member.uid,
+        actionType,
+        summary,
+        timestamp,
+        snapshot,
+      },
+      prevHash
+    );
+
+    let signature: AuditSignature | undefined;
+    if (attestationStatement && attestationStatement.trim()) {
+      const contentHash = await sha256Hex(JSON.stringify(snapshot));
+      const digest = await computeSignatureDigest({
+        documentId: doc.id,
+        versionNumber: doc.versionNumber,
+        stageId: stage.id,
+        signerUid: actor.member.uid,
+        statement: attestationStatement.trim(),
+        signedAt: timestamp,
+        contentHash,
+      });
+      signature = {
+        signerUid: actor.member.uid,
+        signerName: actor.member.displayName,
+        signerRole: actor.role.name,
+        statement: attestationStatement.trim(),
+        signedAt: timestamp,
+        digest,
+      };
+    }
+
     const rev: DocumentRevision = {
       id: makeId("rev"),
       documentId: doc.id,
@@ -287,17 +345,60 @@ export class WorkflowEngine {
       actionType,
       summary,
       publicVisible,
-      timestamp: nowIso(),
-      snapshot: {
-        title: doc.title,
-        subtitle: doc.subtitle,
-        sections: doc.sections.map((s) => ({ ...s })),
-        metadata: { ...doc.metadata },
-      },
+      timestamp,
+      prevHash,
+      entryHash,
+      signature,
+      snapshot,
       diffs: computeDocumentDiff(previousSections, doc.sections),
     };
     await this.backend.appendRevision(tenantId, rev);
     return rev;
+  }
+
+  private assertNotUnderLegalHold(doc: WorkflowDocument): void {
+    if (doc.legalHold?.active) {
+      throw new Error(
+        `Document "${doc.identifier}" is under an active Legal Hold (${doc.legalHold.reason})`
+      );
+    }
+  }
+
+  private assertSectionWriteAccess(
+    actor: ActorResolution,
+    stage: WorkflowStage,
+    section: DocumentSection | undefined
+  ): void {
+    const isOverride = hasPermission(actor.member, actor.role, "workflow:override");
+    if (section?.editableByRoles && section.editableByRoles.length > 0) {
+      const canEditSpecificSection =
+        section.editableByRoles.includes(actor.role.id) &&
+        hasPermission(actor.member, actor.role, "document:edit");
+      if (!canEditSpecificSection && !isOverride) {
+        assertPermission(
+          actor.member,
+          actor.role,
+          "document:edit",
+          `Section "${section.heading}" is restricted to roles: ${section.editableByRoles.join(", ")}`
+        );
+        throw new Error(
+          `Section "${section.heading}" is restricted to roles: ${section.editableByRoles.join(", ")}`
+        );
+      }
+      return;
+    }
+    if (!canEditAtStage(actor.member, actor.role, stage)) {
+      assertPermission(actor.member, actor.role, "document:edit", `Cannot edit in stage "${stage.name}"`);
+      throw new Error(`Role "${actor.role.name}" cannot directly edit in stage "${stage.name}"`);
+    }
+  }
+
+  async verifyDocumentAuditChain(
+    tenantId: string,
+    documentId: string
+  ): Promise<ChainVerificationResult> {
+    const revisions = await this.backend.listRevisions(tenantId, documentId);
+    return verifyRevisionChain(revisions);
   }
 
   private pickAutoTransition(
@@ -505,8 +606,26 @@ export class WorkflowEngine {
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
 
-    if (!canEditAtStage(actor.member, actor.role, stage)) {
+    if (input.sections) {
+      const hasAnySectionChange = input.sections.some((sec) => {
+        const prev = doc.sections.find((p) => p.id === sec.id);
+        return !prev || prev.heading !== sec.heading || prev.body !== sec.body;
+      });
+      if (hasAnySectionChange) {
+        for (const sec of input.sections) {
+          const prev = doc.sections.find((p) => p.id === sec.id);
+          const changed = !prev || prev.heading !== sec.heading || prev.body !== sec.body;
+          if (changed) {
+            this.assertSectionWriteAccess(actor, stage, prev ?? sec);
+          }
+        }
+      } else if (!canEditAtStage(actor.member, actor.role, stage)) {
+        assertPermission(actor.member, actor.role, "document:edit", `Cannot edit in stage "${stage.name}"`);
+        throw new Error(`Role "${actor.role.name}" cannot directly edit in stage "${stage.name}"`);
+      }
+    } else if (!canEditAtStage(actor.member, actor.role, stage)) {
       assertPermission(actor.member, actor.role, "document:edit", `Cannot edit in stage "${stage.name}"`);
       throw new Error(`Role "${actor.role.name}" cannot directly edit in stage "${stage.name}"`);
     }
@@ -589,16 +708,14 @@ export class WorkflowEngine {
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
-
-    if (!canEditAtStage(actor.member, actor.role, stage)) {
-      assertPermission(actor.member, actor.role, "document:edit", `Cannot edit in stage "${stage.name}"`);
-      throw new Error(`Role "${actor.role.name}" cannot directly edit in stage "${stage.name}"`);
-    }
+    this.assertNotUnderLegalHold(doc);
 
     const target = doc.sections.find((s) => s.id === input.sectionId);
     if (!target) {
       throw new Error(`Section "${input.sectionId}" not found`);
     }
+
+    this.assertSectionWriteAccess(actor, stage, target);
 
     const actualSecVersion = target.version ?? 1;
     if (input.expectedSectionVersion !== undefined && actualSecVersion !== input.expectedSectionVersion) {
@@ -755,6 +872,7 @@ export class WorkflowEngine {
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
 
     if (!canRedlineAtStage(actor.member, actor.role, stage)) {
       assertPermission(actor.member, actor.role, "document:redline");
@@ -809,6 +927,7 @@ export class WorkflowEngine {
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
 
     if (
       !canEditAtStage(actor.member, actor.role, stage) &&
@@ -1018,6 +1137,8 @@ export class WorkflowEngine {
     note: string;
     branchStageId?: string;
     nowIso?: string;
+    attestationStatement?: string;
+    actionTokenNonce?: string;
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     const { doc, workflow, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
@@ -1048,6 +1169,25 @@ export class WorkflowEngine {
         throw new Error(`Role "${actor.role.name}" cannot decide parallel branch "${branchStage.name}"`);
       }
 
+      const branchSig: AuditSignature | undefined = input.attestationStatement?.trim()
+        ? {
+            signerUid: actor.member.uid,
+            signerName: actor.member.displayName,
+            signerRole: actor.role.name,
+            statement: input.attestationStatement.trim(),
+            signedAt: timestamp,
+            digest: await computeSignatureDigest({
+              documentId: doc.id,
+              versionNumber: doc.versionNumber + 1,
+              stageId: branchStage.id,
+              signerUid: actor.member.uid,
+              statement: input.attestationStatement.trim(),
+              signedAt: timestamp,
+              contentHash: await sha256Hex(JSON.stringify(doc.sections)),
+            }),
+          }
+        : undefined;
+
       const approval: ApprovalRecord = {
         id: makeId("apr"),
         stageId: branchStage.id,
@@ -1057,6 +1197,8 @@ export class WorkflowEngine {
         decision: input.decision,
         note: input.note,
         timestamp,
+        signature: branchSig,
+        actionTokenNonce: input.actionTokenNonce,
       };
       const nextApprovals = [...doc.approvals, approval];
 
@@ -1092,7 +1234,8 @@ export class WorkflowEngine {
           "reject",
           `${actor.member.displayName} disapproved parallel branch "${branchStage.name}" (${input.note}) -> returned to ${target.name}`,
           doc.sections,
-          true
+          true,
+          input.attestationStatement
         );
         return updated;
       }
@@ -1100,7 +1243,7 @@ export class WorkflowEngine {
       const branchApprovalsCount = nextApprovals.filter(
         (a) => a.stageId === branchStage.id && a.decision === "approved"
       ).length;
-      let nextCompleted = [...(doc.completedBranchStageIds ?? [])];
+      const nextCompleted = [...(doc.completedBranchStageIds ?? [])];
       let nextActive = [...activeBranches];
       if (branchApprovalsCount >= Math.max(1, branchStage.requiredApprovals)) {
         if (!nextCompleted.includes(branchStage.id)) {
@@ -1167,7 +1310,8 @@ export class WorkflowEngine {
         "approve",
         summary,
         doc.sections,
-        true
+        true,
+        input.attestationStatement
       );
       return updated;
     }
@@ -1180,6 +1324,25 @@ export class WorkflowEngine {
       this.assertLayoverElapsed(doc, stage, actor, timestamp);
     }
 
+    const stageSig: AuditSignature | undefined = input.attestationStatement?.trim()
+      ? {
+          signerUid: actor.member.uid,
+          signerName: actor.member.displayName,
+          signerRole: actor.role.name,
+          statement: input.attestationStatement.trim(),
+          signedAt: timestamp,
+          digest: await computeSignatureDigest({
+            documentId: doc.id,
+            versionNumber: doc.versionNumber + 1,
+            stageId: stage.id,
+            signerUid: actor.member.uid,
+            statement: input.attestationStatement.trim(),
+            signedAt: timestamp,
+            contentHash: await sha256Hex(JSON.stringify(doc.sections)),
+          }),
+        }
+      : undefined;
+
     const approval: ApprovalRecord = {
       id: makeId("apr"),
       stageId: stage.id,
@@ -1189,6 +1352,8 @@ export class WorkflowEngine {
       decision: input.decision,
       note: input.note,
       timestamp,
+      signature: stageSig,
+      actionTokenNonce: input.actionTokenNonce,
     };
 
     const nextApprovals = [...doc.approvals, approval];
@@ -1271,7 +1436,8 @@ export class WorkflowEngine {
       actionType,
       summary,
       doc.sections,
-      true
+      true,
+      input.attestationStatement
     );
     return updated;
   }
@@ -1662,6 +1828,7 @@ export class WorkflowEngine {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     assertPermission(actor.member, actor.role, "workflow:override");
     const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
     const revisions = await this.backend.listRevisions(input.tenantId, input.documentId);
     const target = revisions.find((r) => r.versionNumber === input.versionNumber);
     if (!target) {
@@ -1833,6 +2000,7 @@ export class WorkflowEngine {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     assertPermission(actor.member, actor.role, "public:unpublish");
     const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
+    this.assertNotUnderLegalHold(doc);
 
     const updatedDoc: WorkflowDocument = {
       ...doc,
