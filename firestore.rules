@@ -236,7 +236,7 @@ service cloud.firestore {
       return hasOnlyAllowedFields(data, [
           'id', 'name', 'slug', 'domain', 'publicPortalEnabled',
           'publicPortalTitle', 'publicPortalDescription', 'ownerUid',
-          'createdAt', 'updatedAt', 'githubMirror'
+          'createdAt', 'updatedAt', 'githubMirror', 'identityGroupMappings'
         ]) &&
         hasRequiredFields(data, [
           'id', 'name', 'slug', 'domain', 'publicPortalEnabled',
@@ -254,7 +254,8 @@ service cloud.firestore {
         isValidStr(data.ownerUid, 1, 128) &&
         isValidDateString(data.createdAt) &&
         isValidDateString(data.updatedAt) &&
-        (!('githubMirror' in data) || isValidGithubMirror(data.githubMirror));
+        (!('githubMirror' in data) || isValidGithubMirror(data.githubMirror)) &&
+        (!('identityGroupMappings' in data) || (data.identityGroupMappings is list && data.identityGroupMappings.size() <= 50));
     }
 
     function isValidRole(data, roleId) {
@@ -368,10 +369,23 @@ service cloud.firestore {
         (!('githubMirrorUrl' in pr) || isValidUrl(pr.githubMirrorUrl));
     }
 
+    function isValidLegalHold(lh) {
+      return lh is map &&
+        hasOnlyAllowedFields(lh, ['active', 'reason', 'setByUid', 'setByName', 'setAt']) &&
+        hasRequiredFields(lh, ['active', 'reason', 'setByUid', 'setByName', 'setAt']) &&
+        lh.active is bool &&
+        isValidStr(lh.reason, 0, 500) &&
+        isValidStr(lh.setByUid, 1, 128) &&
+        isValidStr(lh.setByName, 1, 128) &&
+        isValidDateString(lh.setAt);
+    }
+
     function isValidDocument(data, tenantId, documentId) {
       return hasOnlyAllowedFields(data, [
           'id', 'tenantId', 'identifier', 'title', 'subtitle', 'documentType',
           'templateId', 'workflowId', 'currentStageId', 'status', 'versionNumber',
+          'activeBranchStageIds', 'completedBranchStageIds', 'stageEnteredAt',
+          'branchEnteredAt', 'legalHold',
           'sections', 'metadata', 'amendments', 'comments', 'approvals', 'votes',
           'publicRelease', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
         ]) &&
@@ -396,6 +410,11 @@ service cloud.firestore {
         data.versionNumber is int &&
         data.versionNumber >= 1 &&
         data.versionNumber <= 100000 &&
+        (!('activeBranchStageIds' in data) || (data.activeBranchStageIds is list && data.activeBranchStageIds.size() <= 20)) &&
+        (!('completedBranchStageIds' in data) || (data.completedBranchStageIds is list && data.completedBranchStageIds.size() <= 20)) &&
+        (!('stageEnteredAt' in data) || isValidDateString(data.stageEnteredAt)) &&
+        (!('branchEnteredAt' in data) || (data.branchEnteredAt is map && data.branchEnteredAt.size() <= 20)) &&
+        (!('legalHold' in data) || isValidLegalHold(data.legalHold)) &&
         data.sections is list &&
         data.sections.size() <= 200 &&
         data.metadata is map &&
@@ -427,11 +446,28 @@ service cloud.firestore {
         snap.metadata.size() <= 100;
     }
 
+    function isValidAuditSignature(sig) {
+      return sig is map &&
+        hasOnlyAllowedFields(sig, [
+          'signerUid', 'signerName', 'signerRole', 'statement', 'signedAt', 'digest'
+        ]) &&
+        hasRequiredFields(sig, [
+          'signerUid', 'signerName', 'signerRole', 'statement', 'signedAt', 'digest'
+        ]) &&
+        isValidStr(sig.signerUid, 1, 128) &&
+        isValidStr(sig.signerName, 1, 128) &&
+        isValidStr(sig.signerRole, 1, 128) &&
+        isValidStr(sig.statement, 1, 2000) &&
+        isValidDateString(sig.signedAt) &&
+        isValidStr(sig.digest, 1, 128);
+    }
+
     function isValidRevision(data, revisionId) {
       return hasOnlyAllowedFields(data, [
           'id', 'documentId', 'versionNumber', 'stageId', 'stageName',
           'actorUid', 'actorName', 'actorRole', 'actionType', 'summary',
-          'publicVisible', 'timestamp', 'snapshot', 'diffs'
+          'publicVisible', 'timestamp', 'prevHash', 'entryHash', 'signature',
+          'snapshot', 'diffs'
         ]) &&
         hasRequiredFields(data, [
           'id', 'documentId', 'versionNumber', 'stageId', 'actorUid',
@@ -449,14 +485,18 @@ service cloud.firestore {
         isValidOptionalStr(data, 'actorName', 1, 128) &&
         isValidOptionalStr(data, 'actorRole', 1, 128) &&
         data.actionType in [
-          'create', 'edit', 'redline_proposed', 'redline_accepted',
+          'create', 'import', 'edit', 'redline_proposed', 'redline_accepted',
           'redline_rejected', 'comment', 'submit', 'approve', 'reject',
           'transition', 'vote_opened', 'vote_cast', 'vote_closed',
-          'clerk_override', 'restore', 'publish', 'unpublish'
+          'clerk_override', 'restore', 'publish', 'unpublish',
+          'legal_hold_updated', 'sla_escalated'
         ] &&
         isValidStr(data.summary, 0, 2000) &&
         data.publicVisible is bool &&
         isValidDateString(data.timestamp) &&
+        isValidOptionalStr(data, 'prevHash', 1, 128) &&
+        isValidOptionalStr(data, 'entryHash', 1, 128) &&
+        (!('signature' in data) || isValidAuditSignature(data.signature)) &&
         isValidRevisionSnapshot(data.snapshot) &&
         data.diffs is list &&
         data.diffs.size() <= 200;

@@ -1,28 +1,28 @@
 # `@diurnalproductions/open-workflow`
 
-Open-source (MIT) TypeScript document-generation, multi-stage workflow, plugin, and GenUI/A2UI control library designed for **Firebase**, **custom HTTP/REST backends**, or **self-hosted Docker** deployments — with optional GitHub public civic mirroring.
+Open-source (MIT) TypeScript document-generation, directed-graph workflow, plugin, and GenUI/A2UI control library built for **Firebase**, **custom HTTP/REST backends**, or **self-hosted Docker** deployments — with optional GitHub public civic mirroring.
 
-Built to modernize legacy legislative systems (such as aging OCaml bill-drafting stores) and rigid SharePoint workflows, while remaining flexible enough for corporate contract redlining and household project management.
+Designed to replace brittle SharePoint/Power Automate workflows and legacy legislative stores (such as aging OCaml systems) with structured section-level governance, native Word `.docx` round-trip redlining, parallel review branches, cryptographic compliance ledgers, and modular domain plugins.
 
 ## Key Capabilities
 
-- **Directed-Graph Workflow Engine (`WorkflowEngine`)**: Multi-stage routing with conditional branches (e.g. automatic Appropriations referral when `fiscalImpactUsd > 0`), required approval counts, automatic disapproval return edges, and roll-call voting with quorum & pass-threshold auto-advancement.
-- **GenUI & A2UI v1.0 Protocol (`@a2ui/web_core` + `@a2ui/react`)**: Role-adaptive A2UI surfaces (`admin` / Clerk, `counsel` / Lawyer, `legislator`, `basic`) generated dynamically via `MessageProcessor` and custom A2UI catalog components, plus natural-language GenUI surface synthesis (`LocalRuleGenUIProvider` & `RemoteGenUIProvider`).
-- **Extensible Plugin System (`@diurnalproductions/open-workflow/plugins`)**:
-  - **Built-in Showcase Packs**: `legislative-fiscal-scoring` (CBO fiscal widget + Fast-Track Continuing Resolution + USLM `.xml` exporter), `legal-compliance-counsel` (counsel verification checklist + Executive Order workflow + `ethics_officer` role), `civic-engagement-widgets` (readability metrics + public portal notice banner), and `household-family-ops`.
-  - **Runtime JSON & URL Plugins**: Load custom `OpenWorkflowPluginManifest` JSON files or URLs directly from the Studio **Plugins** tab or drop `*.json` manifests into `/plugins` when self-hosting.
-  - **Programmatic React & A2UI Plugins**: Register `ReactCodePlugin` extensions with custom React slot widgets (`document_header`, `document_footer`, `public_banner`), custom A2UI catalog components (`buildCatalogWithPlugins`), programmatic `DocumentExporter`s, and `WorkflowEngineHook` listeners.
-- **Lawyer Redlining & Immutable History**: Tracked section amendments (`proposeAmendment`, `resolveAmendment`), internal vs. public comments, deterministic word-level LCS diffs (`computeWordDiff`), monotonic revision snapshots, and Clerk/Admin rollback (`restoreRevision`).
-- **Configurable RBAC & Multi-Tenancy**: 17 fine-grained permissions, role permission matrix, per-user `grant`/`revoke` overrides, and strict tenant isolation (`openWorkflowTenants/{tenantId}/...`).
-- **Public Clean-Bill Portal (`PublicPortalView`)**: Exposes *only* Clerk-certified clean snapshots, public-safe legislative histories, and live roll-call votes — never leaking unpublished drafts, internal notes, or pending counsel redlines.
-- **Multi-Format Exports (`DocumentExporterRegistry`)**: Built-in exports for **PDF** (`pdf-lib`), **Word `.docx`** (`docx` with real strikethrough & bold underline redlines), **Markdown**, **HTML**, **Plain Text**, and **JSON**, plus plugin-supplied custom export formats (such as USLM XML or CSV).
+- **Word `.docx` Round-Trip & Section Optimistic Concurrency**: Export clean `.docx` or native OOXML Track Changes (`<w:ins>` / `<w:del>`), and import existing `.docx`, Markdown, or `.txt` files via `DocumentImporterRegistry` — converting Word tracked changes back into pending workflow redlines with zero SharePoint check-out file-lock deadlocks (`ConcurrencyConflictError`).
+- **Parallel Fan-Out / Fan-In Graph Engine, SLA Clocks, & Visual Canvas**: Route documents across parallel review branches (`fanOutStageIds`) with `all`, `any`, or `quorum` join gates (`parallel_join`), enforce mandatory public layovers and business-day SLA escalations (`WorkflowDiagnosticsCard`), run structural graph simulations (`simulateWorkflowDryRun`), and inspect live flows in the SVG `WorkflowGraphCanvas`.
+- **Tamper-Evident SHA-256 Audit Ledger & Certified Compliance Packets**: Chains every revision with deterministic SHA-256 hashes (`prevHash` -> `entryHash`, verified via `verifyRevisionChain`), records cryptographic e-signature attestations, enforces Legal Holds and section-level `editableByRoles`, and exports 1-click `compliance-packet.zip` archives containing clean PDF/Markdown, audit JSON, and chain verification proofs.
+- **Plugin-First Domain Architecture (`@diurnalproductions/open-workflow/plugins`)**:
+  - **`government-legislative-suite` (`GOVERNMENT_LEGISLATIVE_PLUGIN` & `BUILTIN_REACT_CODE_PLUGINS`)**: Dual-referral chamber workflow (`wf-dual-referral-bill`), two-reading municipal ordinance flow (`wf-municipal-ordinance-readings`), statutory line numbering, U.S.C./C.F.R./Pub. L./internal section citation validation, secondary amendment trees + conflict matrix, statutory layover clock widgets, and 1-click FOIA / Sunshine Act Exemption 5 `.zip` packets.
+  - **Additional Built-in Packs**: `legislative-fiscal-scoring`, `legal-compliance-counsel`, `civic-engagement-widgets`, and `household-family-ops`.
+  - **Custom & Runtime Plugins**: Load JSON manifests via URL, paste custom manifests, drop `./plugins/*.json` into Docker containers, or register code plugins with custom importers, exporters, hooks, React slot controls (`document_header`, `document_editor_toolbar`, `workflow_inspector`, `compliance_panel`, `document_footer`, `public_banner`), and custom A2UI catalog components (`buildCatalogWithPlugins`).
+- **Enterprise Identity Sync & Signed Off-App Approval Cards**: Map Microsoft Entra ID, Okta, Google Workspace, and OIDC groups to tenant roles (`syncExternalIdentityMember`) and generate single-use HMAC-SHA256 signed action tokens (`createSignedActionToken`, `executeSignedDecisionToken`) rendered as Email HTML, Microsoft Teams Adaptive Cards, Slack Block Kit payloads, and webhook events.
+- **GenUI Plain-English Workflow Synthesizer, Conflict Summarizer, & Cross-Revision Search**: Synthesize validated parallel/conditional workflows directly from natural language (`generateWorkflowFromNaturalLanguage`), summarize amendment conflicts and historical diffs in plain English, and search across active text, metadata, roll-call votes, and archived revisions (`searchWorkspaceDocuments`).
+- **Public Clean-Bill Portal (`PublicPortalView`)**: Publishes *only* Clerk-certified clean snapshots, searchable legislative histories, and live roll-call votes — strictly isolating internal comments and confidential redlines.
 
 ## Architecture: Firebase, Custom HTTP Backend, or Self-Hosted Docker
 
 - **Pure Firebase (`@diurnalproductions/open-workflow/firebase`)**: `FirebaseClientWorkflowAdapter` (Web SDK) and `FirebaseAdminWorkflowAdapter` (Admin SDK) connect to **any** Firebase project (`openWorkflowTenants/{tenantId}/...`) with declarative multi-tenant RBAC in [`firestore.rules`](./firestore.rules).
-- **Custom HTTP Backend (`@diurnalproductions/open-workflow/http`)**: `HttpWorkflowAdapter` speaks a clean REST contract (`GET/PUT/DELETE /tenants/{tenantId}/...`) so organizations can back Open Workflow with their own PostgreSQL, Go, Python, or Node service.
-- **Self-Hosted Docker & Local JSON File (`@diurnalproductions/open-workflow/node` + `@diurnalproductions/open-workflow/server`)**: Includes a standalone HTTP server + bundled Studio/Portal UI, `JsonFileWorkflowAdapter`, drop-in `./plugins/*.json` loader, [`Dockerfile`](./Dockerfile), and [`docker-compose.yml`](./docker-compose.yml).
-- **Optional Public Mirror (`@diurnalproductions/open-workflow/github`)**: When enabled by a Clerk/Admin, `GitHubMirrorAdapter` commits *only* Clerk-published clean bills and public JSON history to a public GitHub repository while keeping private drafts and legal redlines out of GitHub.
+- **Custom HTTP Backend (`@diurnalproductions/open-workflow/http`)**: `HttpWorkflowAdapter` speaks a clean REST contract (`GET/PUT/DELETE /tenants/{tenantId}/...`) for PostgreSQL, Go, Python, or Node services.
+- **Self-Hosted Docker & Local JSON File (`@diurnalproductions/open-workflow/node` + `@diurnalproductions/open-workflow/server`)**: Includes a standalone HTTP server + bundled Studio/Portal UI, `/api/identity/sync`, `/api/action-tokens`, `/api/action-tokens/execute`, `JsonFileWorkflowAdapter`, drop-in `./plugins/*.json` loader, [`Dockerfile`](./Dockerfile), and [`docker-compose.yml`](./docker-compose.yml).
+- **Optional Public Mirror (`@diurnalproductions/open-workflow/github`)**: When enabled by a Clerk/Admin, `GitHubMirrorAdapter` commits *only* Clerk-published clean bills and public JSON history to a public GitHub repository.
 
 ## Installation
 
@@ -45,7 +45,8 @@ Environment variables:
 - `OPEN_WORKFLOW_DEFAULT_TENANT`: initial tenant ID (default `default-chamber`)
 - `OPEN_WORKFLOW_ADMIN_EMAIL`: initial Chief Clerk Admin email
 - `OPEN_WORKFLOW_REMOTE_BACKEND_URL` / `OPEN_WORKFLOW_REMOTE_BACKEND_TOKEN`: used when `OPEN_WORKFLOW_BACKEND=http`
-- `OPEN_WORKFLOW_API_TOKEN`: optional bearer token protecting `/api/state`, `/api/action`, and `/api/storage/*`
+- `OPEN_WORKFLOW_API_TOKEN`: optional bearer token protecting API endpoints
+- `OPEN_WORKFLOW_ACTION_TOKEN_SECRET`: HMAC-SHA256 signing secret for off-app approval card tokens
 
 ## Consulting & Custom Setup
 
