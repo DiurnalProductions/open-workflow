@@ -463,6 +463,9 @@ export function OpenWorkflowStudio({
               sectionId: String(payload.sectionId),
               proposedBody: String(payload.proposedBody),
               rationale: String(payload.rationale || "Counsel amendment"),
+              parentAmendmentId: payload.parentAmendmentId
+                ? String(payload.parentAmendmentId)
+                : undefined,
             });
             break;
           case "resolve_amendment":
@@ -1016,6 +1019,20 @@ export function OpenWorkflowStudio({
                 member={activeMember}
                 role={activeRole}
                 document={activeDoc}
+                workflow={activeWorkflow}
+                revisions={activeRevisions}
+                onA2uiAction={handleA2uiAction}
+              />
+              <PluginWidgetSlot
+                slot="compliance_panel"
+                installedPlugins={installedPlugins}
+                codePlugins={codePlugins}
+                uiProfile={activeRole?.uiProfile ?? "basic"}
+                member={activeMember}
+                role={activeRole}
+                document={activeDoc}
+                workflow={activeWorkflow}
+                revisions={activeRevisions}
                 onA2uiAction={handleA2uiAction}
               />
             </div>
@@ -1120,6 +1137,21 @@ export function OpenWorkflowStudio({
                 member={activeMember}
                 role={activeRole}
                 document={activeDoc}
+                workflow={activeWorkflow}
+                revisions={activeRevisions}
+                onA2uiAction={handleA2uiAction}
+              />
+
+              <PluginWidgetSlot
+                slot="document_editor_toolbar"
+                installedPlugins={installedPlugins}
+                codePlugins={codePlugins}
+                uiProfile={activeRole?.uiProfile ?? "basic"}
+                member={activeMember}
+                role={activeRole}
+                document={activeDoc}
+                workflow={activeWorkflow}
+                revisions={activeRevisions}
                 onA2uiAction={handleA2uiAction}
               />
 
@@ -1368,6 +1400,20 @@ export function OpenWorkflowStudio({
                 member={activeMember}
                 role={activeRole}
                 document={activeDoc}
+                workflow={activeWorkflow}
+                revisions={activeRevisions}
+                onA2uiAction={handleA2uiAction}
+              />
+              <PluginWidgetSlot
+                slot="compliance_panel"
+                installedPlugins={installedPlugins}
+                codePlugins={codePlugins}
+                uiProfile={activeRole?.uiProfile ?? "basic"}
+                member={activeMember}
+                role={activeRole}
+                document={activeDoc}
+                workflow={activeWorkflow}
+                revisions={activeRevisions}
                 onA2uiAction={handleA2uiAction}
               />
             </div>
@@ -1537,6 +1583,19 @@ export function OpenWorkflowStudio({
                 workflow={activeWorkflow}
                 document={activeDoc}
                 diagnostic={activeDiagnostic}
+              />
+
+              <PluginWidgetSlot
+                slot="workflow_inspector"
+                installedPlugins={installedPlugins}
+                codePlugins={codePlugins}
+                uiProfile={activeRole?.uiProfile ?? "basic"}
+                member={activeMember}
+                role={activeRole}
+                document={activeDoc}
+                workflow={activeWorkflow}
+                revisions={activeRevisions}
+                onA2uiAction={handleA2uiAction}
               />
 
               <div>

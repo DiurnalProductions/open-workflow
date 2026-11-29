@@ -1,4 +1,5 @@
 import type { OpenWorkflowPluginManifest } from "../core/types";
+import { GOVERNMENT_LEGISLATIVE_PLUGIN } from "./government-legislative";
 
 export const LEGISLATIVE_FISCAL_PLUGIN: OpenWorkflowPluginManifest = {
   id: "legislative-fiscal-scoring",
@@ -507,6 +508,7 @@ export const HOUSEHOLD_FAMILY_PLUGIN: OpenWorkflowPluginManifest = {
 };
 
 export const BUILTIN_PLUGINS: OpenWorkflowPluginManifest[] = [
+  GOVERNMENT_LEGISLATIVE_PLUGIN,
   LEGISLATIVE_FISCAL_PLUGIN,
   LEGAL_COMPLIANCE_PLUGIN,
   CIVIC_ENGAGEMENT_PLUGIN,

@@ -6,11 +6,13 @@ import { OPEN_WORKFLOW_COMPONENTS, OPEN_WORKFLOW_CATALOG_ID } from "../a2ui/cata
 import { hasPermission } from "../core/permissions";
 import type {
   DeclarativeWidgetDefinition,
+  DocumentRevision,
   OpenWorkflowPluginManifest,
   RoleDefinition,
   TenantMember,
   UiProfile,
   WidgetSlot,
+  WorkflowDefinition,
   WorkflowDocument,
 } from "../core/types";
 import type { OpenWorkflowCodePlugin } from "../plugins/registry";
@@ -23,6 +25,8 @@ export interface ReactPluginWidget {
   visibleToProfiles?: UiProfile[];
   render: (context: {
     document?: WorkflowDocument;
+    workflow?: WorkflowDefinition;
+    revisions?: DocumentRevision[];
     member?: TenantMember;
     role?: RoleDefinition;
   }) => React.ReactNode;
@@ -55,6 +59,8 @@ export interface PluginWidgetSlotProps {
   member?: TenantMember;
   role?: RoleDefinition;
   document?: WorkflowDocument;
+  workflow?: WorkflowDefinition;
+  revisions?: DocumentRevision[];
   onA2uiAction?: (action: ActionPayload) => void | Promise<void>;
 }
 
@@ -90,6 +96,8 @@ export function PluginWidgetSlot({
   member,
   role,
   document,
+  workflow,
+  revisions,
   onA2uiAction,
 }: PluginWidgetSlotProps) {
   const declarativeWidgets = installedPlugins
@@ -218,7 +226,7 @@ export function PluginWidgetSlot({
           }}
         >
           <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 6 }}>{pw.title}</div>
-          {pw.render({ document, member, role })}
+          {pw.render({ document, workflow, revisions, member, role })}
         </div>
       ))}
     </div>

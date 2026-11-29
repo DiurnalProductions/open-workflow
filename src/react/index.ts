@@ -17,6 +17,10 @@ export {
   type WorkflowGraphCanvasProps,
 } from "./WorkflowGraphCanvas";
 export {
+  createGovernmentLegislativeReactPlugin,
+  BUILTIN_REACT_CODE_PLUGINS,
+} from "./government-plugin";
+export {
   OPEN_WORKFLOW_COMPONENTS,
   openWorkflowCatalog,
 } from "../a2ui/catalog";

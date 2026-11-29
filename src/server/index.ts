@@ -361,6 +361,9 @@ export async function startOpenWorkflowServer(options: OpenWorkflowServerOptions
               sectionId: String(payload.sectionId),
               proposedBody: String(payload.proposedBody),
               rationale: String(payload.rationale || "Counsel amendment"),
+              parentAmendmentId: payload.parentAmendmentId
+                ? String(payload.parentAmendmentId)
+                : undefined,
             });
             break;
           case "resolve_amendment":

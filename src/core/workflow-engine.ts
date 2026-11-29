@@ -869,6 +869,7 @@ export class WorkflowEngine {
     sectionId: string;
     proposedBody: string;
     rationale: string;
+    parentAmendmentId?: string;
   }): Promise<WorkflowDocument> {
     const actor = await this.resolveActor(input.tenantId, input.actorUid);
     const { doc, stage } = await this.getDocAndWorkflow(input.tenantId, input.documentId);
@@ -884,14 +885,27 @@ export class WorkflowEngine {
       throw new Error(`Section "${input.sectionId}" not found`);
     }
 
+    let baselineBody = section.body;
+    if (input.parentAmendmentId) {
+      const parentAmd = doc.amendments.find((a) => a.id === input.parentAmendmentId);
+      if (!parentAmd) {
+        throw new Error(`Parent amendment "${input.parentAmendmentId}" not found`);
+      }
+      if (parentAmd.sectionId !== section.id) {
+        throw new Error(`Secondary amendment must target the same section as parent amendment "${parentAmd.id}"`);
+      }
+      baselineBody = parentAmd.proposedBody;
+    }
+
     const amendment: ProposedAmendment = {
       id: makeId("amd"),
       sectionId: section.id,
+      parentAmendmentId: input.parentAmendmentId,
       authorUid: actor.member.uid,
       authorName: actor.member.displayName,
       authorRole: actor.role.name,
       rationale: input.rationale,
-      originalBody: section.body,
+      originalBody: baselineBody,
       proposedBody: input.proposedBody,
       status: "pending",
       createdAt: nowIso(),
