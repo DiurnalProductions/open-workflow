@@ -20,6 +20,7 @@ export {
   createGovernmentLegislativeReactPlugin,
   BUILTIN_REACT_CODE_PLUGINS,
 } from "./government-plugin";
+export { createCreatorMarketplaceReactPlugin } from "./marketplace-plugin";
 export {
   OPEN_WORKFLOW_COMPONENTS,
   openWorkflowCatalog,

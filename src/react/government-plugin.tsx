@@ -8,6 +8,7 @@ import {
   formatNumberedStatutoryLines,
   type AmendmentTreeNode,
 } from "../plugins/government-legislative";
+import { createCreatorMarketplaceReactPlugin } from "./marketplace-plugin";
 import type { ReactCodePlugin } from "./PluginWidgetSlot";
 
 function downloadZip(filename: string, mimeType: string, bytes: Uint8Array) {
@@ -238,4 +239,5 @@ export function createGovernmentLegislativeReactPlugin(): ReactCodePlugin {
 
 export const BUILTIN_REACT_CODE_PLUGINS: ReactCodePlugin[] = [
   createGovernmentLegislativeReactPlugin(),
+  createCreatorMarketplaceReactPlugin(),
 ];

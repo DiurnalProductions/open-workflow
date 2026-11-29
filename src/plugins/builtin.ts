@@ -1,4 +1,5 @@
 import type { OpenWorkflowPluginManifest } from "../core/types";
+import { CREATOR_MARKETPLACE_PLUGIN } from "./creator-marketplace";
 import { GOVERNMENT_LEGISLATIVE_PLUGIN } from "./government-legislative";
 
 export const LEGISLATIVE_FISCAL_PLUGIN: OpenWorkflowPluginManifest = {
@@ -509,6 +510,7 @@ export const HOUSEHOLD_FAMILY_PLUGIN: OpenWorkflowPluginManifest = {
 
 export const BUILTIN_PLUGINS: OpenWorkflowPluginManifest[] = [
   GOVERNMENT_LEGISLATIVE_PLUGIN,
+  CREATOR_MARKETPLACE_PLUGIN,
   LEGISLATIVE_FISCAL_PLUGIN,
   LEGAL_COMPLIANCE_PLUGIN,
   CIVIC_ENGAGEMENT_PLUGIN,
