@@ -7,6 +7,7 @@ export interface PublicPortalViewProps {
   data: PublicPortalData;
   studioHref?: string;
   onDownloadExport?: (format: ExportFormat, release: PublicRelease) => void;
+  onPurchaseRelease?: (release: PublicRelease) => void;
 }
 
 function triggerBrowserDownload(filename: string, mimeType: string, bytes: Uint8Array) {
@@ -23,6 +24,7 @@ export function PublicPortalView({
   data,
   studioHref,
   onDownloadExport,
+  onPurchaseRelease,
 }: PublicPortalViewProps) {
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string>(data.releases[0]?.documentId ?? "");
@@ -157,6 +159,16 @@ export function PublicPortalView({
                         Live Vote Open
                       </span>
                     ) : null}
+                    {rel.fulfillment?.status === "embedded" ? (
+                      <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 999, background: "#ede9fe", color: "#5b21b6", fontWeight: 700 }}>
+                        Embedded
+                      </span>
+                    ) : null}
+                    {rel.commerce?.enabled ? (
+                      <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 999, background: "#fef3c7", color: "#92400e", fontWeight: 700 }}>
+                        ${(rel.commerce.priceCents / 100).toFixed(2)}
+                      </span>
+                    ) : null}
                   </div>
                 </button>
               );
@@ -183,6 +195,16 @@ export function PublicPortalView({
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "flex-start" }}>
+                  {active.commerce?.enabled && onPurchaseRelease ? (
+                    <button
+                      type="button"
+                      data-testid="purchase-release-btn"
+                      onClick={() => onPurchaseRelease(active)}
+                      style={{ padding: "6px 12px", borderRadius: 8, border: "none", background: "#16a34a", color: "#ffffff", fontSize: 12, fontWeight: 700, cursor: "pointer" }}
+                    >
+                      Purchase (${(active.commerce.priceCents / 100).toFixed(2)})
+                    </button>
+                  ) : null}
                   {(["pdf", "docx", "md", "txt"] as const).map((fmt) => (
                     <button
                       key={fmt}
@@ -210,6 +232,26 @@ export function PublicPortalView({
                 <div style={{ fontSize: 12, padding: "6px 10px", borderRadius: 8, background: "rgba(2, 132, 199, 0.1)" }}>
                   {exportStatus}
                 </div>
+              ) : null}
+
+              {active.artifacts && active.artifacts.length > 0 ? (
+                <section
+                  data-testid="public-release-artifacts"
+                  style={{ border: "1px solid var(--ow-border, #e2e8f0)", borderRadius: 12, padding: 14, display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}
+                >
+                  <div style={{ fontWeight: 700 }}>
+                    Verified Release Artifacts ({active.artifacts.length})
+                    {active.fulfillment?.status === "embedded" ? ` · ${active.fulfillment.targetName} Embedded` : ""}
+                  </div>
+                  {active.artifacts.map((art) => (
+                    <div key={art.id} style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 12 }}>
+                      <span>
+                        <strong>{art.filename}</strong> ({art.archiveEntries?.length ?? 0} archived files)
+                      </span>
+                      <code>sha256:{art.sha256.slice(0, 14)}</code>
+                    </div>
+                  ))}
+                </section>
               ) : null}
 
               {active.activeVote ? (

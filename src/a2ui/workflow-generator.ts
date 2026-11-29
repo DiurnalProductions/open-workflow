@@ -63,15 +63,17 @@ export function generateWorkflowFromNaturalLanguage(
     options?.domain ??
     (/bill|floor vote|committee|ordinance|judiciary|appropriations/i.test(prompt)
       ? "government"
-      : /contract|procurement|cfo|vendor|legal/i.test(prompt)
-        ? "corporate"
-        : "custom");
+      : /zip|bundle|game|murder mystery|marketplace|creator|submission/i.test(prompt)
+        ? "marketplace"
+        : /contract|procurement|cfo|vendor|legal/i.test(prompt)
+          ? "corporate"
+          : "custom");
 
   const thresholdUsd = parseCurrencyThreshold(prompt);
   const layoverHours = parseNoticeHours(prompt);
   const parallelPair = extractParallelBranchNames(prompt);
   const hasVote = /floor vote|roll[- ]?call|board vote|vote/i.test(prompt);
-  const hasLegalRejectLoop = /legal|counsel|reject|loop back|return to drafting/i.test(prompt);
+  const hasLegalRejectLoop = /legal|counsel|reject|loop back|return to drafting|send back|revise|playtest/i.test(prompt);
 
   const stages: WorkflowStage[] = [
     {

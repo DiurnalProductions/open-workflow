@@ -1,5 +1,9 @@
 export { A2uiSurfaceView, type A2uiSurfaceViewProps } from "./A2uiSurfaceView";
 export {
+  ArtifactBundlePanel,
+  type ArtifactBundlePanelProps,
+} from "./ArtifactBundlePanel";
+export {
   OpenWorkflowStudio,
   type OpenWorkflowStudioProps,
   type StudioActionHandler,

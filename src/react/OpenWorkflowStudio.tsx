@@ -30,10 +30,13 @@ import type {
   OpenWorkflowPluginManifest,
   Permission,
   RoleDefinition,
+  SubmissionCommerceConfig,
+  SubmissionKind,
   Tenant,
   TenantDomain,
   TenantMember,
   TenantWorkspaceState,
+  WorkflowArtifact,
   WorkflowDefinition,
   WorkflowDocument,
   WorkflowStage,
@@ -49,6 +52,7 @@ import {
   type SimulatedPersonaScenarioId,
 } from "../presets/congressional-demo";
 import { A2uiSurfaceView } from "./A2uiSurfaceView";
+import { ArtifactBundlePanel } from "./ArtifactBundlePanel";
 import {
   PluginWidgetSlot,
   buildCatalogWithPlugins,
@@ -70,6 +74,8 @@ export interface OpenWorkflowStudioProps {
   onWorkspaceChange?: (next: TenantWorkspaceState) => void;
   onSelectTenant?: (tenantId: string) => void | Promise<void>;
   onCreateTenant?: (input: { name: string; domain: TenantDomain }) => void | Promise<void>;
+  onConnectPayoutAccount?: () => Promise<void>;
+  onDownloadArtifact?: (artifact: WorkflowArtifact) => void;
   genUIProvider?: GenUIProvider;
   publicPortalHref?: string;
   enablePersonaSimulator?: boolean;
@@ -162,6 +168,8 @@ export function OpenWorkflowStudio({
   onWorkspaceChange,
   onSelectTenant,
   onCreateTenant,
+  onConnectPayoutAccount,
+  onDownloadArtifact,
   genUIProvider,
   publicPortalHref,
   enablePersonaSimulator = true,
@@ -188,6 +196,7 @@ export function OpenWorkflowStudio({
   const [newDocTemplateId, setNewDocTemplateId] = useState(
     workspace.templates[0]?.id ?? ""
   );
+  const [newDocSubmissionKind, setNewDocSubmissionKind] = useState<SubmissionKind>("document");
 
   const [showNewTenantModal, setShowNewTenantModal] = useState(false);
   const [newTenantName, setNewTenantName] = useState("");
@@ -425,6 +434,8 @@ export function OpenWorkflowStudio({
               identifier: payload.identifier ? String(payload.identifier) : undefined,
               templateId: payload.templateId ? String(payload.templateId) : undefined,
               workflowId: payload.workflowId ? String(payload.workflowId) : undefined,
+              submissionKind: payload.submissionKind as SubmissionKind | undefined,
+              commerce: payload.commerce as Partial<SubmissionCommerceConfig> | undefined,
             });
             setSelectedDocId(created.id);
             break;
@@ -621,6 +632,60 @@ export function OpenWorkflowStudio({
               workflowId: String(payload.workflowId),
               targetStageId: payload.targetStageId ? String(payload.targetStageId) : undefined,
               reason: payload.reason ? String(payload.reason) : undefined,
+            });
+            break;
+          case "upload_artifact": {
+            const bytes = base64ToUint8(String(payload.fileBase64 || ""));
+            await engine.uploadArtifact({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              filename: String(payload.filename || "artifact.bin"),
+              path: payload.path ? String(payload.path) : undefined,
+              mimeType: payload.mimeType ? String(payload.mimeType) : undefined,
+              bytes,
+              tags: Array.isArray(payload.tags) ? payload.tags.map(String) : undefined,
+              extraValidators: codePlugins
+                .filter((p) => p.enabled)
+                .flatMap((p) => p.validators ?? []),
+            });
+            break;
+          }
+          case "upload_file_bundle": {
+            const rawFiles = Array.isArray(payload.files)
+              ? (payload.files as Array<{ path: string; fileBase64: string; mimeType?: string }>)
+              : [];
+            await engine.uploadFileBundle({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              bundleFilename: payload.bundleFilename ? String(payload.bundleFilename) : undefined,
+              files: rawFiles.map((f) => ({
+                path: f.path,
+                mimeType: f.mimeType,
+                bytes: base64ToUint8(f.fileBase64 || ""),
+              })),
+              tags: Array.isArray(payload.tags) ? payload.tags.map(String) : undefined,
+              extraValidators: codePlugins
+                .filter((p) => p.enabled)
+                .flatMap((p) => p.validators ?? []),
+            });
+            break;
+          }
+          case "remove_artifact":
+            await engine.removeArtifact({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              artifactId: String(payload.artifactId),
+            });
+            break;
+          case "update_commerce":
+            await engine.updateCommerceConfig({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              commerce: (payload.commerce ?? {}) as Partial<SubmissionCommerceConfig>,
             });
             break;
           case "save_template":
@@ -1094,6 +1159,17 @@ export function OpenWorkflowStudio({
                   </option>
                 ))}
               </select>
+              <select
+                aria-label="Submission kind"
+                value={newDocSubmissionKind}
+                onChange={(e) => setNewDocSubmissionKind(e.target.value as SubmissionKind)}
+                style={inputStyle}
+              >
+                <option value="document">Document</option>
+                <option value="archive">Zip Archive / Package</option>
+                <option value="file_bundle">Multi-File Collection</option>
+                <option value="hybrid">Hybrid (Document + Files)</option>
+              </select>
               <button
                 type="button"
                 style={primaryBtnStyle}
@@ -1105,8 +1181,9 @@ export function OpenWorkflowStudio({
                       title: newDocTitle.trim(),
                       identifier: newDocIdentifier.trim() || undefined,
                       templateId: newDocTemplateId || undefined,
+                      submissionKind: newDocSubmissionKind,
                     },
-                    "Creating document..."
+                    "Creating submission..."
                   );
                   setNewDocTitle("");
                   setNewDocIdentifier("");
@@ -1283,6 +1360,65 @@ export function OpenWorkflowStudio({
                 workflow={activeWorkflow}
                 revisions={activeRevisions}
                 onA2uiAction={handleA2uiAction}
+              />
+
+              <ArtifactBundlePanel
+                document={activeDoc}
+                canEdit={Boolean(
+                  activeMember &&
+                    activeRole &&
+                    (canEditAtStage(activeMember, activeRole, activeStage) ||
+                      activeStage?.kind === "draft" ||
+                      hasPermission(activeMember, activeRole, "workflow:override"))
+                )}
+                canManageCommerce={Boolean(
+                  activeMember &&
+                    activeRole &&
+                    (hasPermission(activeMember, activeRole, "document:edit") ||
+                      hasPermission(activeMember, activeRole, "tenant:manage"))
+                )}
+                onUploadArtifact={async (input) => {
+                  await runMutation(
+                    "upload_artifact",
+                    {
+                      documentId: activeDoc.id,
+                      ...input,
+                    },
+                    `Uploading ${input.filename}...`
+                  );
+                }}
+                onUploadFileBundle={async (input) => {
+                  await runMutation(
+                    "upload_file_bundle",
+                    {
+                      documentId: activeDoc.id,
+                      ...input,
+                    },
+                    `Packing ${input.files.length} files into ${input.bundleFilename}...`
+                  );
+                }}
+                onRemoveArtifact={async (artifactId) => {
+                  await runMutation(
+                    "remove_artifact",
+                    {
+                      documentId: activeDoc.id,
+                      artifactId,
+                    },
+                    "Removing artifact..."
+                  );
+                }}
+                onUpdateCommerce={async (commerce) => {
+                  await runMutation(
+                    "update_commerce",
+                    {
+                      documentId: activeDoc.id,
+                      commerce,
+                    },
+                    "Updating storefront pricing..."
+                  );
+                }}
+                onConnectPayoutAccount={onConnectPayoutAccount}
+                onDownloadArtifact={onDownloadArtifact}
               />
 
               <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 12 }}>
