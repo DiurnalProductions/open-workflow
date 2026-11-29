@@ -1,4 +1,4 @@
-import type { ProcessableMessage } from "@a2ui/web_core";
+import { MessageProcessor, type ProcessableMessage } from "@a2ui/web_core";
 import type {
   DocumentRevision,
   OpenWorkflowPluginManifest,
@@ -7,7 +7,7 @@ import type {
   WorkflowDefinition,
   WorkflowDocument,
 } from "../core/types";
-import { OPEN_WORKFLOW_CATALOG_ID } from "./schemas";
+import { OPEN_WORKFLOW_CATALOG_ID, openWorkflowSchemaCatalog } from "./schemas";
 import { buildRoleAdaptiveSurfaceMessages } from "./surface-composer";
 import {
   generateWorkflowFromNaturalLanguage,
@@ -352,6 +352,109 @@ export class RemoteGenUIProvider implements GenUIProvider {
         return this.fallback.generateSurface(prompt, context);
       }
       return data;
+    } catch {
+      return this.fallback.generateSurface(prompt, context);
+    }
+  }
+}
+
+export interface GeminiGenUIProviderOptions {
+  apiKey?: string;
+  model?: string;
+  fetchImpl?: typeof fetch;
+  fallback?: GenUIProvider;
+}
+
+export class GeminiGenUIProvider implements GenUIProvider {
+  private readonly apiKey?: string;
+  private readonly model: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly fallback: GenUIProvider;
+
+  constructor(options?: GeminiGenUIProviderOptions) {
+    this.apiKey = options?.apiKey;
+    this.model = options?.model || "gemini-2.5-flash";
+    this.fetchImpl = options?.fetchImpl ?? fetch;
+    this.fallback = options?.fallback ?? new LocalRuleGenUIProvider();
+  }
+
+  async generateSurface(prompt: string, context: GenUIContext): Promise<GenUIResponse> {
+    if (!this.apiKey) {
+      return this.fallback.generateSurface(prompt, context);
+    }
+
+    const surfaceId = `genui_ai_${context.document.id.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+    const instruction = [
+      "You are an A2UI v1.0 UI generator for Open Workflow.",
+      `Output valid JSON with keys { "summary": string, "messages": ProcessableMessage[] }.`,
+      `Use catalogId "${OPEN_WORKFLOW_CATALOG_ID}" and surfaceId "${surfaceId}".`,
+      "Only use component names: Column, Row, Card, Text, Button, GuidedChecklistCard, ExportPanelCard, DecisionActionCard, WorkflowDiagnosticsCard, WorkflowDraftPreviewCard.",
+      "All component ids MUST be valid UAX #31 identifiers using letters, digits, and underscores only (never hyphens).",
+      "Use root component id 'root'.",
+    ].join(" ");
+
+    const userContext = JSON.stringify({
+      prompt,
+      document: {
+        id: context.document.id,
+        identifier: context.document.identifier,
+        title: context.document.title,
+        submissionKind: context.document.submissionKind ?? "document",
+        stageId: context.document.currentStageId,
+        versionNumber: context.document.versionNumber,
+        artifactCount: context.document.artifacts?.length ?? 0,
+      },
+      role: context.role.name,
+      uiProfile: context.role.uiProfile,
+      plugins: (context.plugins ?? [])
+        .filter((p) => p.enabled)
+        .map((p) => ({
+          id: p.id,
+          name: p.name,
+          genuiIntents: p.genuiIntents ?? [],
+        })),
+    });
+
+    try {
+      const resp = await this.fetchImpl(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent?key=${encodeURIComponent(this.apiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: instruction }] },
+            contents: [{ role: "user", parts: [{ text: userContext }] }],
+            generationConfig: { responseMimeType: "application/json" },
+          }),
+        }
+      );
+
+      if (!resp.ok) {
+        return this.fallback.generateSurface(prompt, context);
+      }
+
+      const json = (await resp.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawText) {
+        return this.fallback.generateSurface(prompt, context);
+      }
+
+      const candidate = JSON.parse(rawText) as GenUIResponse;
+      if (!candidate || !Array.isArray(candidate.messages) || candidate.messages.length === 0) {
+        return this.fallback.generateSurface(prompt, context);
+      }
+
+      const processor = new MessageProcessor([openWorkflowSchemaCatalog as never]);
+      const errors = processor.processMessagesWithErrors(candidate.messages);
+      processor.dispose();
+
+      if (errors.length > 0) {
+        return this.fallback.generateSurface(prompt, context);
+      }
+
+      return candidate;
     } catch {
       return this.fallback.generateSurface(prompt, context);
     }

@@ -37,8 +37,10 @@ export {
   type SurfaceComposerInput,
 } from "./a2ui/surface-composer";
 export {
+  GeminiGenUIProvider,
   LocalRuleGenUIProvider,
   RemoteGenUIProvider,
+  type GeminiGenUIProviderOptions,
   type GenUIContext,
   type GenUIProvider,
   type GenUIResponse,
