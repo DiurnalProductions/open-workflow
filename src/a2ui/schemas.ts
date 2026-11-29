@@ -206,6 +206,20 @@ export const WorkflowDiagnosticsCardApi = {
   }),
 };
 
+export const WorkflowDraftPreviewCardApi = {
+  name: "WorkflowDraftPreviewCard",
+  schema: z.object({
+    workflowName: CommonSchemas.DynamicString,
+    description: CommonSchemas.DynamicString,
+    stageCount: CommonSchemas.DynamicNumber,
+    transitionCount: CommonSchemas.DynamicNumber,
+    stageNames: z.array(z.string()),
+    explanation: z.array(z.string()),
+    workflowJson: CommonSchemas.DynamicString,
+    canInstall: CommonSchemas.DynamicBoolean,
+  }),
+};
+
 export const hasItemsFunction = createFunctionImplementation(
   {
     name: "has_items",
@@ -230,6 +244,7 @@ export const OPEN_WORKFLOW_COMPONENT_APIS = [
   GuidedChecklistCardApi,
   ExportPanelCardApi,
   WorkflowDiagnosticsCardApi,
+  WorkflowDraftPreviewCardApi,
 ];
 
 export const openWorkflowSchemaCatalog = new Catalog(

@@ -1,5 +1,6 @@
 import type { ProcessableMessage } from "@a2ui/web_core";
 import type {
+  DocumentRevision,
   OpenWorkflowPluginManifest,
   RoleDefinition,
   TenantMember,
@@ -8,6 +9,11 @@ import type {
 } from "../core/types";
 import { OPEN_WORKFLOW_CATALOG_ID } from "./schemas";
 import { buildRoleAdaptiveSurfaceMessages } from "./surface-composer";
+import {
+  generateWorkflowFromNaturalLanguage,
+  summarizeAmendmentConflictsPlainEnglish,
+  summarizeRevisionDiffPlainEnglish,
+} from "./workflow-generator";
 
 export interface GenUIContext {
   document: WorkflowDocument;
@@ -15,6 +21,7 @@ export interface GenUIContext {
   member: TenantMember;
   role: RoleDefinition;
   plugins?: OpenWorkflowPluginManifest[];
+  revisions?: DocumentRevision[];
 }
 
 export interface GenUIResponse {
@@ -24,6 +31,7 @@ export interface GenUIResponse {
     sectionHeading: string;
     body: string;
   };
+  generatedWorkflow?: WorkflowDefinition;
 }
 
 export interface GenUIProvider {
@@ -82,6 +90,91 @@ export class LocalRuleGenUIProvider implements GenUIProvider {
                       },
                     ]
                   : []),
+              ] as never,
+            },
+          },
+        ],
+      };
+    }
+
+    if (
+      q.includes("build a") ||
+      q.includes("create a workflow") ||
+      q.includes("workflow where") ||
+      q.includes("send bills") ||
+      q.includes("dual-refer") ||
+      q.includes("parallel review")
+    ) {
+      const { workflow: generated, explanation } = generateWorkflowFromNaturalLanguage(prompt, {
+        createdBy: context.member.uid,
+      });
+      return {
+        summary: `Synthesized verified workflow "${generated.name}" with ${generated.stages.length} stages and ${generated.transitions.length} transitions.`,
+        generatedWorkflow: generated,
+        messages: [
+          {
+            version: "1.0",
+            createSurface: { surfaceId, catalogId: OPEN_WORKFLOW_CATALOG_ID },
+          },
+          {
+            version: "1.0",
+            updateComponents: {
+              surfaceId,
+              components: [
+                { id: "root", component: "Column", gap: 10, children: ["hdr", "wf_preview"] },
+                { id: "hdr", component: "Text", text: "GenUI Plain-English Workflow Synthesizer", variant: "h2" },
+                {
+                  id: "wf_preview",
+                  component: "WorkflowDraftPreviewCard",
+                  workflowName: generated.name,
+                  description: generated.description,
+                  stageCount: generated.stages.length,
+                  transitionCount: generated.transitions.length,
+                  stageNames: generated.stages.map((s) => s.name),
+                  explanation,
+                  workflowJson: JSON.stringify(generated),
+                  canInstall:
+                    context.role.uiProfile === "admin" ||
+                    context.role.permissions.includes("workflow:design"),
+                },
+              ] as never,
+            },
+          },
+        ],
+      };
+    }
+
+    if (
+      q.includes("conflict") ||
+      q.includes("summarize diff") ||
+      q.includes("changelog") ||
+      q.includes("plain english")
+    ) {
+      const conflictReport = summarizeAmendmentConflictsPlainEnglish(context.document);
+      const revs = [...(context.revisions ?? [])].sort(
+        (a, b) => a.versionNumber - b.versionNumber
+      );
+      const latestDiffText =
+        revs.length >= 2
+          ? summarizeRevisionDiffPlainEnglish(revs[revs.length - 2], revs[revs.length - 1])
+          : `Document is currently at v${context.document.versionNumber} with no prior diff pair available.`;
+
+      return {
+        summary: `${conflictReport.summary} ${latestDiffText}`,
+        messages: [
+          {
+            version: "1.0",
+            createSurface: { surfaceId, catalogId: OPEN_WORKFLOW_CATALOG_ID },
+          },
+          {
+            version: "1.0",
+            updateComponents: {
+              surfaceId,
+              components: [
+                { id: "root", component: "Column", gap: 10, children: ["hdr", "conflict_txt", "diff_txt"] },
+                { id: "hdr", component: "Text", text: "Plain-English Conflict & Changelog Summary", variant: "h2" },
+                { id: "conflict_txt", component: "Text", text: conflictReport.summary, variant: "body" },
+                { id: "diff_txt", component: "Text", text: latestDiffText, variant: "caption" },
               ] as never,
             },
           },

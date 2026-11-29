@@ -8,6 +8,12 @@ export * from "./core/exporters";
 export * from "./core/importers";
 export * from "./core/identity-sync";
 export * from "./core/action-tokens";
+export * from "./core/search";
+export {
+  generateWorkflowFromNaturalLanguage,
+  summarizeRevisionDiffPlainEnglish,
+  summarizeAmendmentConflictsPlainEnglish,
+} from "./a2ui/workflow-generator";
 export type { WorkflowBackendAdapter, PublicMirrorAdapter } from "./adapters/types";
 export { InMemoryWorkflowAdapter } from "./adapters/memory-adapter";
 export {

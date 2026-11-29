@@ -35,7 +35,12 @@ export function PublicPortalView({
       (r) =>
         r.identifier.toLowerCase().includes(q) ||
         r.title.toLowerCase().includes(q) ||
-        r.stageName.toLowerCase().includes(q)
+        r.stageName.toLowerCase().includes(q) ||
+        r.cleanSections.some(
+          (s) => s.heading.toLowerCase().includes(q) || s.body.toLowerCase().includes(q)
+        ) ||
+        r.publicHistory.some((h) => h.summary.toLowerCase().includes(q)) ||
+        Object.entries(r.metadata).some(([k, v]) => `${k} ${String(v)}`.toLowerCase().includes(q))
     );
   }, [data.releases, search]);
 

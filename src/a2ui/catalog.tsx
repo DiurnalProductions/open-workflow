@@ -16,6 +16,7 @@ import {
   TextApi,
   VoteCastCardApi,
   WorkflowDiagnosticsCardApi,
+  WorkflowDraftPreviewCardApi,
   WorkflowStatusCardApi,
   hasItemsFunction,
 } from "./schemas";
@@ -731,6 +732,83 @@ const WorkflowDiagnosticsCardComponent = createComponentImplementation(
   }
 );
 
+const WorkflowDraftPreviewCardComponent = createComponentImplementation(
+  WorkflowDraftPreviewCardApi,
+  ({ props }) => {
+    const surface = useA2uiSurface();
+    return (
+      <div
+        data-testid="a2ui-workflow-draft-preview"
+        style={{
+          border: "1px solid #0284c7",
+          borderRadius: 12,
+          padding: 14,
+          background: "var(--ow-card-bg, #f8fafc)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 8,
+        }}
+      >
+        <div style={{ fontWeight: 800, fontSize: 15 }}>{props.workflowName}</div>
+        <div style={{ fontSize: 12, opacity: 0.82 }}>{props.description}</div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {(props.stageNames ?? []).map((name, idx) => (
+            <span
+              key={`${name}-${idx}`}
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                padding: "3px 8px",
+                borderRadius: 999,
+                background: "#e0f2fe",
+                color: "#0369a1",
+              }}
+            >
+              {idx + 1}. {name}
+            </span>
+          ))}
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 12 }}>
+          {(props.explanation ?? []).map((line, idx) => (
+            <div key={idx}>• {line}</div>
+          ))}
+        </div>
+        {props.canInstall ? (
+          <button
+            type="button"
+            onClick={() =>
+              surface?.dispatchAction(
+                {
+                  event: {
+                    name: "install_generated_workflow",
+                    context: {
+                      workflowJson: props.workflowJson,
+                    },
+                  },
+                },
+                "workflow_draft_preview"
+              )
+            }
+            style={{
+              alignSelf: "flex-start",
+              padding: "7px 14px",
+              borderRadius: 8,
+              border: "none",
+              background: "#0369a1",
+              color: "#ffffff",
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            Install Generated Workflow ({props.stageCount} stages, {props.transitionCount} routes)
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+);
+
 export const OPEN_WORKFLOW_COMPONENTS = [
   ColumnComponent,
   RowComponent,
@@ -746,6 +824,7 @@ export const OPEN_WORKFLOW_COMPONENTS = [
   GuidedChecklistCardComponent,
   ExportPanelCardComponent,
   WorkflowDiagnosticsCardComponent,
+  WorkflowDraftPreviewCardComponent,
 ];
 
 export const openWorkflowCatalog = new Catalog(

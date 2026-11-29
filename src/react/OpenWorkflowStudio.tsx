@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import type { ActionPayload } from "@a2ui/web_core";
 import { LocalRuleGenUIProvider, type GenUIProvider } from "../a2ui/genui-provider";
 import { buildRoleAdaptiveSurfaceMessages } from "../a2ui/surface-composer";
+import { generateWorkflowFromNaturalLanguage } from "../a2ui/workflow-generator";
 import { buildApprovalCardPayloads } from "../core/action-tokens";
 import { verifyRevisionChain, type ChainVerificationResult } from "../core/audit-ledger";
 import { computeDocumentDiff } from "../core/diff";
@@ -16,6 +17,7 @@ import {
   hasPermission,
   resolveEffectivePermissions,
 } from "../core/permissions";
+import { searchWorkspaceDocuments } from "../core/search";
 import type {
   DocumentSection,
   DocumentTemplate,
@@ -224,6 +226,9 @@ export function OpenWorkflowStudio({
   const [ssoGroupId, setSsoGroupId] = useState("");
   const [ssoGroupName, setSsoGroupName] = useState("");
   const [ssoTargetRoleId, setSsoTargetRoleId] = useState(workspace.roles[0]?.id ?? "");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchStatusFilter, setSearchStatusFilter] = useState<"" | WorkflowDocument["status"]>("");
+  const [nlWorkflowPrompt, setNlWorkflowPrompt] = useState("");
 
   useEffect(() => {
     setActingUid(currentUserUid);
@@ -715,6 +720,26 @@ export function OpenWorkflowStudio({
     }
   };
 
+  const filteredDocs = useMemo<Array<{ doc: WorkflowDocument; snippet?: string }>>(() => {
+    const q = searchQuery.trim();
+    if (!q && !searchStatusFilter) {
+      return workspace.documents.map((d) => ({ doc: d, snippet: undefined }));
+    }
+    const hits = searchWorkspaceDocuments(workspace, {
+      text: q || undefined,
+      status: searchStatusFilter || undefined,
+      includeRevisionHistory: true,
+    });
+    const out: Array<{ doc: WorkflowDocument; snippet?: string }> = [];
+    for (const hit of hits) {
+      const found = workspace.documents.find((d) => d.id === hit.documentId);
+      if (found) {
+        out.push({ doc: found, snippet: hit.matches[0]?.snippet });
+      }
+    }
+    return out;
+  }, [workspace, searchQuery, searchStatusFilter]);
+
   const handleA2uiAction = async (action: ActionPayload) => {
     const ctx = (action.context ?? {}) as Record<string, unknown>;
     if (action.name === "export_document") {
@@ -722,6 +747,11 @@ export function OpenWorkflowStudio({
         (ctx.format as ExportFormat) || "pdf",
         (ctx.mode as "clean" | "redlined") || "clean"
       );
+      return;
+    }
+    if (action.name === "install_generated_workflow" && typeof ctx.workflowJson === "string") {
+      const wf = JSON.parse(ctx.workflowJson) as WorkflowDefinition;
+      await runMutation("save_workflow", { workflow: wf }, `Installing generated workflow "${wf.name}"...`);
       return;
     }
     await runMutation(action.name, ctx, `Running ${action.name}...`);
@@ -741,6 +771,7 @@ export function OpenWorkflowStudio({
         member: activeMember,
         role: activeRole,
         plugins: combinedPlugins,
+        revisions: activeRevisions,
       });
       setGenUiResult({ summary: res.summary, messages: res.messages });
     } catch (err) {
@@ -1054,7 +1085,30 @@ export function OpenWorkflowStudio({
             </div>
           ) : null}
 
-          {workspace.documents.map((doc) => {
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <input
+              type="search"
+              aria-label="Search documents and revision history"
+              placeholder="Search bills, sections, votes, history..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              style={{ ...inputStyle, fontSize: 12 }}
+            />
+            <select
+              aria-label="Filter by status"
+              value={searchStatusFilter}
+              onChange={(e) => setSearchStatusFilter(e.target.value as "" | WorkflowDocument["status"])}
+              style={{ ...inputStyle, fontSize: 11, padding: "5px 8px" }}
+            >
+              <option value="">All Statuses</option>
+              <option value="active">Active</option>
+              <option value="completed">Completed / Enacted</option>
+              <option value="rejected">Rejected</option>
+              <option value="archived">Archived</option>
+            </select>
+          </div>
+
+          {filteredDocs.map(({ doc, snippet }) => {
             const wf = workspace.workflows.find((w) => w.id === doc.workflowId);
             const st = wf?.stages.find((s) => s.id === doc.currentStageId);
             const isSelected = activeDoc?.id === doc.id;
@@ -1078,6 +1132,9 @@ export function OpenWorkflowStudio({
                   <span>v{doc.versionNumber}</span>
                 </div>
                 <div style={{ fontWeight: 700, fontSize: 13, marginTop: 3 }}>{doc.title}</div>
+                {snippet ? (
+                  <div style={{ fontSize: 11, opacity: 0.72, marginTop: 3 }}>{snippet}</div>
+                ) : null}
                 <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
                   <span style={{ fontSize: 11, padding: "2px 7px", borderRadius: 999, background: "#e0f2fe", color: "#0369a1", fontWeight: 600 }}>
                     {st?.name ?? doc.currentStageId}
@@ -1600,6 +1657,39 @@ export function OpenWorkflowStudio({
                 document={activeDoc}
                 diagnostic={activeDiagnostic}
               />
+
+              <div style={{ padding: 12, borderRadius: 10, border: "1px dashed #0284c7", display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <input
+                  type="text"
+                  aria-label="Plain-English workflow prompt"
+                  placeholder="Describe a workflow in plain English (e.g. 'Send bills over $500k to both Appropriations and Judiciary in parallel, enforce 48h layover before floor vote')..."
+                  value={nlWorkflowPrompt}
+                  onChange={(e) => setNlWorkflowPrompt(e.target.value)}
+                  style={{ ...inputStyle, flex: "1 1 320px" }}
+                />
+                <button
+                  type="button"
+                  style={primaryBtnStyle}
+                  onClick={() => {
+                    if (!nlWorkflowPrompt.trim()) return;
+                    const { workflow } = generateWorkflowFromNaturalLanguage(
+                      nlWorkflowPrompt,
+                      {
+                        domain: workspace.tenant.domain,
+                        createdBy: activeMember?.uid || currentUserUid,
+                      }
+                    );
+                    runMutation(
+                      "save_workflow",
+                      { workflow },
+                      `Saving GenUI workflow "${workflow.name}"...`
+                    );
+                    setNlWorkflowPrompt("");
+                  }}
+                >
+                  Synthesize &amp; Install Workflow
+                </button>
+              </div>
 
               <PluginWidgetSlot
                 slot="workflow_inspector"
