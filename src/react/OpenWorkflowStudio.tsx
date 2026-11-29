@@ -32,10 +32,12 @@ import type {
   RoleDefinition,
   SubmissionCommerceConfig,
   SubmissionKind,
+  SubmissionLink,
   Tenant,
   TenantDomain,
   TenantMember,
   TenantWorkspaceState,
+  WebhookSubscription,
   WorkflowArtifact,
   WorkflowDefinition,
   WorkflowDocument,
@@ -53,6 +55,7 @@ import {
 } from "../presets/congressional-demo";
 import { A2uiSurfaceView } from "./A2uiSurfaceView";
 import { ArtifactBundlePanel } from "./ArtifactBundlePanel";
+import { WorkspaceBoardView } from "./WorkspaceBoardView";
 import {
   PluginWidgetSlot,
   buildCatalogWithPlugins,
@@ -85,6 +88,7 @@ export interface OpenWorkflowStudioProps {
 
 type StudioTab =
   | "document"
+  | "board"
   | "history"
   | "workflow"
   | "templates"
@@ -245,6 +249,15 @@ export function OpenWorkflowStudio({
   const [draftWorkflow, setDraftWorkflow] = useState<WorkflowDefinition | null>(null);
   const [draftExplanation, setDraftExplanation] = useState<string[]>([]);
   const [refinePrompt, setRefinePrompt] = useState("");
+  const [exportWatermarkText, setExportWatermarkText] = useState("");
+  const [linkTargetDocId, setLinkTargetDocId] = useState(workspace.documents[1]?.id ?? "");
+  const [linkRelation, setLinkRelation] = useState<SubmissionLink["relation"]>("related");
+  const [newWebhookUrl, setNewWebhookUrl] = useState("");
+  const [newWebhookFormat, setNewWebhookFormat] = useState<NonNullable<WebhookSubscription["format"]>>("slack");
+  const [newWebhookSecret, setNewWebhookSecret] = useState("ow_whsec_demo_secret_12345");
+  const [retentionDaysInput, setRetentionDaysInput] = useState(
+    String(workspace.tenant.retentionPolicy?.archiveAfterDays ?? 365)
+  );
 
   useEffect(() => {
     setActingUid(currentUserUid);
@@ -765,6 +778,43 @@ export function OpenWorkflowStudio({
               payload.scenarioId as SimulatedPersonaScenarioId
             );
             break;
+          case "add_document_link":
+            await engine.addDocumentLink({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              targetDocumentId: String(payload.targetDocumentId),
+              relation: (payload.relation as SubmissionLink["relation"]) || "related",
+              label: payload.label ? String(payload.label) : undefined,
+            });
+            break;
+          case "remove_document_link":
+            await engine.removeDocumentLink({
+              tenantId,
+              documentId: String(payload.documentId),
+              actorUid,
+              linkId: String(payload.linkId),
+            });
+            break;
+          case "bulk_action":
+            await engine.bulkAdvanceOrAssign({
+              tenantId,
+              actorUid,
+              documentIds: Array.isArray(payload.documentIds)
+                ? payload.documentIds.map(String)
+                : [],
+              action: payload.action === "archive" ? "archive" : "assign_workflow",
+              workflowId: payload.workflowId ? String(payload.workflowId) : undefined,
+              reason: payload.reason ? String(payload.reason) : undefined,
+            });
+            break;
+          case "run_scheduled_maintenance":
+            await engine.runScheduledMaintenance({
+              tenantId,
+              actorUid,
+              nowIso: payload.nowIso ? String(payload.nowIso) : undefined,
+            });
+            break;
           default:
             throw new Error(`Unsupported studio action: ${actionName}`);
         }
@@ -800,6 +850,7 @@ export function OpenWorkflowStudio({
           includeHistory: exportIncludeHistory,
           includeVotes: true,
           includeMetadata: true,
+          watermarkText: exportWatermarkText.trim() || undefined,
         }
       );
       triggerDownload(result.filename, result.mimeType, result.bytes);
@@ -917,6 +968,7 @@ export function OpenWorkflowStudio({
 
   const visibleTabs: Array<{ id: StudioTab; label: string }> = [
     { id: "document", label: "Document & GenUI" },
+    { id: "board", label: "Board & Views" },
     { id: "history", label: "History & Diffs" },
     ...(canDesignWorkflow ? [{ id: "workflow" as const, label: "Workflow Designer" }] : []),
     ...(canManageTemplates || canCreateDoc ? [{ id: "templates" as const, label: "Templates" }] : []),
@@ -1457,6 +1509,14 @@ export function OpenWorkflowStudio({
                         />
                         History
                       </label>
+                      <input
+                        type="text"
+                        aria-label="PDF watermark text"
+                        placeholder="Optional PDF watermark..."
+                        value={exportWatermarkText}
+                        onChange={(e) => setExportWatermarkText(e.target.value)}
+                        style={{ ...inputStyle, width: 150, padding: "4px 8px", fontSize: 12 }}
+                      />
                       {(["pdf", "docx", "md", "txt", "html", "json"] as const).map((fmt) => (
                         <button key={fmt} type="button" style={btnStyle} onClick={() => handleExport(fmt)}>
                           {fmt.toUpperCase()}
@@ -1684,6 +1744,118 @@ export function OpenWorkflowStudio({
                 revisions={activeRevisions}
                 onA2uiAction={handleA2uiAction}
               />
+
+              <section style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: 10 }}>
+                <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800 }}>
+                  Linked Submissions &amp; Dependencies ({activeDoc.links?.length ?? 0})
+                </h3>
+                {(activeDoc.links ?? []).length === 0 ? (
+                  <div style={{ fontSize: 12, opacity: 0.72 }}>
+                    No cross-links yet. Link amendments, dependency bills, or expansion bundles.
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {(activeDoc.links ?? []).map((lnk) => (
+                      <div
+                        key={lnk.id}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          fontSize: 12,
+                          padding: "6px 10px",
+                          borderRadius: 8,
+                          border: "1px solid var(--ow-border, #e2e8f0)",
+                        }}
+                      >
+                        <div>
+                          <strong style={{ textTransform: "uppercase", color: "#0284c7" }}>
+                            {lnk.relation.replace("_", " ")}
+                          </strong>{" "}
+                          · {lnk.label || lnk.targetDocumentId}
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            style={{ ...btnStyle, padding: "4px 8px", fontSize: 11 }}
+                            onClick={() => setSelectedDocId(lnk.targetDocumentId)}
+                          >
+                            Open Target
+                          </button>
+                          {canEditDoc ? (
+                            <button
+                              type="button"
+                              style={{ ...btnStyle, padding: "4px 8px", fontSize: 11, color: "#dc2626" }}
+                              onClick={() =>
+                                runMutation(
+                                  "remove_document_link",
+                                  { documentId: activeDoc.id, linkId: lnk.id },
+                                  "Removing link..."
+                                )
+                              }
+                            >
+                              Unlink
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {canEditDoc && workspace.documents.length > 1 ? (
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <select
+                      aria-label="Link relation"
+                      value={linkRelation}
+                      onChange={(e) => setLinkRelation(e.target.value as SubmissionLink["relation"])}
+                      style={inputStyle}
+                    >
+                      <option value="related">Related</option>
+                      <option value="amends">Amends</option>
+                      <option value="depends_on">Depends On</option>
+                      <option value="supersedes">Supersedes</option>
+                      <option value="bundled_with">Bundled With</option>
+                    </select>
+                    <select
+                      aria-label="Link target submission"
+                      value={linkTargetDocId}
+                      onChange={(e) => setLinkTargetDocId(e.target.value)}
+                      style={inputStyle}
+                    >
+                      {workspace.documents
+                        .filter((d) => d.id !== activeDoc.id)
+                        .map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.identifier}: {d.title}
+                          </option>
+                        ))}
+                    </select>
+                    <button
+                      type="button"
+                      data-testid="add-document-link-btn"
+                      style={btnStyle}
+                      onClick={() => {
+                        const target =
+                          linkTargetDocId ||
+                          workspace.documents.find((d) => d.id !== activeDoc.id)?.id;
+                        if (!target) return;
+                        runMutation(
+                          "add_document_link",
+                          {
+                            documentId: activeDoc.id,
+                            targetDocumentId: target,
+                            relation: linkRelation,
+                          },
+                          "Linking submission..."
+                        );
+                      }}
+                    >
+                      + Link Submission
+                    </button>
+                  </div>
+                ) : null}
+              </section>
               <PluginWidgetSlot
                 slot="compliance_panel"
                 installedPlugins={installedPlugins}
@@ -2894,7 +3066,213 @@ export function OpenWorkflowStudio({
                   </div>
                 ))}
               </div>
+
+              <div
+                data-testid="governance-webhooks-panel"
+                style={{
+                  paddingTop: 12,
+                  borderTop: "1px solid var(--ow-border, #e2e8f0)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <h3 style={{ fontSize: 15, margin: 0 }}>
+                  Outbound Webhooks, Retention Policy &amp; SIEM Compliance
+                </h3>
+                <div style={{ fontSize: 12, opacity: 0.78 }}>
+                  Configured webhooks ({(workspace.tenant.webhooks ?? []).length}): dispatch HMAC-SHA256 signed events to Slack, Microsoft Teams, Discord, or custom automation endpoints.
+                </div>
+                {(workspace.tenant.webhooks ?? []).map((wh) => (
+                  <div
+                    key={wh.id}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 12,
+                      padding: 8,
+                      borderRadius: 8,
+                      border: "1px solid var(--ow-border, #e2e8f0)",
+                    }}
+                  >
+                    <span>
+                      <strong>[{(wh.format ?? "json").toUpperCase()}]</strong> <code>{wh.url}</code>
+                    </span>
+                    <button
+                      type="button"
+                      style={{ ...btnStyle, padding: "4px 8px", fontSize: 11, color: "#dc2626" }}
+                      onClick={() =>
+                        runMutation(
+                          "update_tenant_settings",
+                          {
+                            patch: {
+                              webhooks: (workspace.tenant.webhooks ?? []).filter(
+                                (item) => item.id !== wh.id
+                              ),
+                            },
+                          },
+                          "Removing webhook subscription..."
+                        )
+                      }
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <input
+                    type="url"
+                    aria-label="Webhook endpoint URL"
+                    placeholder="https://hooks.slack.com/services/..."
+                    value={newWebhookUrl}
+                    onChange={(e) => setNewWebhookUrl(e.target.value)}
+                    style={{ ...inputStyle, flex: "1 1 220px" }}
+                  />
+                  <select
+                    aria-label="Webhook payload format"
+                    value={newWebhookFormat}
+                    onChange={(e) =>
+                      setNewWebhookFormat(e.target.value as NonNullable<WebhookSubscription["format"]>)
+                    }
+                    style={inputStyle}
+                  >
+                    <option value="slack">Slack Block Kit</option>
+                    <option value="teams">Microsoft Teams Card</option>
+                    <option value="discord">Discord Embed</option>
+                    <option value="json">Signed JSON</option>
+                  </select>
+                  <input
+                    type="text"
+                    aria-label="Webhook signing secret"
+                    placeholder="HMAC signing secret"
+                    value={newWebhookSecret}
+                    onChange={(e) => setNewWebhookSecret(e.target.value)}
+                    style={{ ...inputStyle, width: 170 }}
+                  />
+                  <button
+                    type="button"
+                    style={btnStyle}
+                    onClick={async () => {
+                      if (!newWebhookUrl.trim()) return;
+                      const nextHook: WebhookSubscription = {
+                        id: `wh-${Date.now().toString(36)}`,
+                        url: newWebhookUrl.trim(),
+                        secret: newWebhookSecret.trim() || "ow_whsec_default",
+                        events: ["*"],
+                        enabled: true,
+                        format: newWebhookFormat,
+                        createdAt: new Date().toISOString(),
+                      };
+                      await runMutation(
+                        "update_tenant_settings",
+                        {
+                          patch: {
+                            webhooks: [...(workspace.tenant.webhooks ?? []), nextHook],
+                          },
+                        },
+                        "Saving webhook subscription..."
+                      );
+                      setNewWebhookUrl("");
+                    }}
+                  >
+                    + Add Webhook
+                  </button>
+                </div>
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", fontSize: 12 }}>
+                  <span>Retention Auto-Archive (days):</span>
+                  <input
+                    type="number"
+                    min={1}
+                    aria-label="Retention archive days"
+                    value={retentionDaysInput}
+                    onChange={(e) => setRetentionDaysInput(e.target.value)}
+                    style={{ ...inputStyle, width: 90, padding: "4px 8px" }}
+                  />
+                  <button
+                    type="button"
+                    style={btnStyle}
+                    onClick={() =>
+                      runMutation(
+                        "update_tenant_settings",
+                        {
+                          patch: {
+                            retentionPolicy: {
+                              enabled: true,
+                              archiveAfterDays: Math.max(1, Number(retentionDaysInput) || 365),
+                              respectLegalHold: true,
+                            },
+                          },
+                        },
+                        "Updating retention policy..."
+                      )
+                    }
+                  >
+                    Enable Retention Policy
+                  </button>
+                  <button
+                    type="button"
+                    style={btnStyle}
+                    onClick={() =>
+                      runMutation(
+                        "run_scheduled_maintenance",
+                        {},
+                        "Running SLA & retention maintenance..."
+                      )
+                    }
+                  >
+                    Run Scheduled SLA &amp; Retention Tick
+                  </button>
+                </div>
+              </div>
             </section>
+          ) : null}
+
+          {resolvedTab === "board" ? (
+            <WorkspaceBoardView
+              workspace={workspace}
+              activeWorkflow={activeWorkflow}
+              canBulkOperate={Boolean(
+                activeMember &&
+                  activeRole &&
+                  (hasPermission(activeMember, activeRole, "workflow:design") ||
+                    hasPermission(activeMember, activeRole, "workflow:override") ||
+                    hasPermission(activeMember, activeRole, "document:edit"))
+              )}
+              onSelectDocument={(id) => {
+                setSelectedDocId(id);
+                setActiveTab("document");
+              }}
+              onBulkAction={async (input) => {
+                await runMutation("bulk_action", input, "Executing bulk operation...");
+              }}
+              onRunMaintenance={async () => {
+                await runMutation(
+                  "run_scheduled_maintenance",
+                  {},
+                  "Evaluating SLA & retention schedules..."
+                );
+              }}
+              onExportSiem={
+                engine
+                  ? async (format) => {
+                      if (!activeMember) return;
+                      const out = await engine.exportSiemAuditLog({
+                        tenantId: workspace.tenant.id,
+                        actorUid: activeMember.uid,
+                        format,
+                      });
+                      triggerDownload(
+                        out.filename,
+                        out.mimeType,
+                        new TextEncoder().encode(out.content)
+                      );
+                    }
+                  : undefined
+              }
+            />
           ) : null}
         </main>
       </div>

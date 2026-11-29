@@ -4,6 +4,10 @@ export {
   type ArtifactBundlePanelProps,
 } from "./ArtifactBundlePanel";
 export {
+  WorkspaceBoardView,
+  type WorkspaceBoardViewProps,
+} from "./WorkspaceBoardView";
+export {
   OpenWorkflowStudio,
   type OpenWorkflowStudioProps,
   type StudioActionHandler,
